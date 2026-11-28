@@ -1,0 +1,16 @@
+# secrets
+.env
+backend/.env
+
+# python
+__pycache__/
+*.pyc
+venv/
+.venv/
+
+# node
+node_modules/
+frontend/dist/
+
+# local database
+backend/medicine_agent.db
