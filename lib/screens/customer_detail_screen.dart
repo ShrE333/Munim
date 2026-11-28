@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
 import '../models/models.dart';
+import '../services/api_client.dart';
 import '../services/guardrails.dart';
 import '../services/munim_brain.dart';
 import '../services/scheduler.dart';
@@ -11,12 +12,31 @@ import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
 
-class CustomerDetailScreen extends StatelessWidget {
+class CustomerDetailScreen extends StatefulWidget {
   final String customerId;
   const CustomerDetailScreen({super.key, required this.customerId});
 
   @override
+  State<CustomerDetailScreen> createState() => _CustomerDetailScreenState();
+}
+
+class _CustomerDetailScreenState extends State<CustomerDetailScreen> {
+  @override
+  void initState() {
+    super.initState();
+    // The customer list carries a balance, not a history. Opening the screen
+    // fetches the real entries and repayments, which is what the ledger below
+    // is built from.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        context.read<AppState>().loadCustomerDetail(widget.customerId);
+      }
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final customerId = widget.customerId;
     final s = context.watch<AppState>();
     final c = s.customerById(customerId);
     if (c == null) {
@@ -594,14 +614,22 @@ class CustomerDetailScreen extends StatelessWidget {
             ),
             const SizedBox(height: 18),
             ElevatedButton(
-              onPressed: () {
+              onPressed: () async {
                 final amt = double.tryParse(ctrl.text) ?? 0;
                 if (amt <= 0) return;
-                s.recordRepayment(c.id, amt, 'Cash at counter');
+                final messenger = ScaffoldMessenger.of(context);
                 Navigator.pop(ctx);
-                ScaffoldMessenger.of(context).showSnackBar(
-                  SnackBar(content: Text('${money0.format(amt)} recorded in khata')),
+                final msg = await s.recordRepaymentRemote(
+                  customerId: c.id,
+                  amount: amt,
+                  via: 'cash',
+                  // One key for this submission; a retry reuses it rather
+                  // than crediting the repayment twice.
+                  idempotencyKey: ApiClient.newIdempotencyKey(),
                 );
+                messenger
+                  ..hideCurrentSnackBar()
+                  ..showSnackBar(SnackBar(content: Text(msg)));
               },
               child: const Text('Save to khata'),
             ),

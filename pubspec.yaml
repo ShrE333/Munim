@@ -48,6 +48,10 @@ dependencies:
   crypto: ^3.0.8
   encrypt: ^5.0.3
   mobile_scanner: ^7.5.0
+  # Playback for call recordings served by the backend (GET /api/calls/{id}).
+  audioplayers: ^6.1.0
+  # Opening the payment link a call sent to the customer.
+  url_launcher: ^6.3.1
 
 dev_dependencies:
   flutter_test:

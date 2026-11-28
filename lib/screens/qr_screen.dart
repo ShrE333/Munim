@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 
 import 'package:flutter/material.dart';
@@ -5,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 
+import '../services/api_client.dart';
 import '../services/munim_brain.dart';
 import '../services/qr_payloads.dart';
 import '../state/app_state.dart';
@@ -483,6 +485,9 @@ class _PaymentQrTabState extends State<_PaymentQrTab> {
   final _amount = TextEditingController();
   bool _charging = false;
 
+  /// Held across retries of one submission. See [_recordSale].
+  String? _saleKey;
+
   @override
   void dispose() {
     _amount.dispose();
@@ -580,8 +585,8 @@ class _PaymentQrTabState extends State<_PaymentQrTab> {
             Expanded(
               child: _tile(
                 _charging ? Icons.hourglass_top_rounded : Icons.bolt_rounded,
-                'Test pay',
-                _charging ? () {} : () => _testTransaction(s),
+                'Record sale',
+                _charging ? () {} : () => _recordSale(s),
               ),
             ),
           ],
@@ -595,44 +600,51 @@ class _PaymentQrTabState extends State<_PaymentQrTab> {
         ),
         const SizedBox(height: 12),
         _InfoPanel(
-          icon: s.cfg.paytmLive
+          icon: s.cfg.apiLive
               ? Icons.cloud_done_rounded
-              : Icons.science_rounded,
-          tint: s.cfg.paytmLive
+              : Icons.phone_android_rounded,
+          tint: s.cfg.apiLive
               ? AppColors.success.withValues(alpha: .22)
               : Colors.white.withValues(alpha: .1),
-          text: s.cfg.paytmLive
-              ? 'Paytm ${s.cfg.isProductionHost ? "production" : "staging"} is '
-                  'connected. "Test pay" creates a real signed order on '
-                  '${s.cfg.paytmHost} and records it in your ledger.'
-              : 'No Paytm credentials saved yet, so "Test pay" uses the local '
-                  'sandbox. Add your staging MID and key in Profile → '
-                  'Developer settings to make these real.',
+          text: s.cfg.apiLive
+              ? 'The backend records payments and announces them on the '
+                  'soundbox. "Record sale" books a counter sale through it.'
+              : 'No backend configured, so "Record sale" writes to this '
+                  'device only. Add a backend URL in Profile → Developer '
+                  'settings to make it real.',
         ),
       ],
     );
   }
 
-  Future<void> _testTransaction(AppState s) async {
+  /// Book a sale taken at the counter.
+  ///
+  /// The key is minted once here and reused if the call is retried, so a
+  /// timeout cannot book the same sale twice.
+  Future<void> _recordSale(AppState s) async {
     final amount = _value ?? 1.0;
+    _saleKey ??= ApiClient.newIdempotencyKey();
+
     setState(() => _charging = true);
-    final res = await s.createPaytmOrder(
+    final msg = await s.recordCounterSale(
       amount: amount,
-      payerName: 'Test Customer',
-      note: 'Counter QR test',
+      payerName: 'Counter Customer',
+      method: 'upi',
+      idempotencyKey: _saleKey!,
     );
     if (!mounted) return;
-    setState(() => _charging = false);
+    setState(() {
+      _charging = false;
+      // Succeeded, so the next sale is a new submission and needs a new key.
+      _saleKey = null;
+    });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        backgroundColor: res.ok ? AppColors.success : AppColors.danger,
-        content: Text(
-          '${res.simulated ? "Sandbox" : "Paytm"}: ${res.message}',
-        ),
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(msg),
         duration: const Duration(seconds: 4),
-      ),
-    );
+      ));
   }
 }
 
@@ -652,8 +664,25 @@ class _KhataQrTabState extends State<_KhataQrTab> {
   String? _customerId;
   late String _ref = _newRef();
 
+  /// The payload the backend issued, which takes precedence over anything the
+  /// app can build. The backend records the request, so a scan resolves
+  /// against something it knows about — a locally invented code would resolve
+  /// against nothing and the approval would never arrive.
+  String? _remotePayload;
+  String? _remoteRef;
+  bool _fetching = false;
+  String? _remoteError;
+  Timer? _debounce;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _requestRemote());
+  }
+
   @override
   void dispose() {
+    _debounce?.cancel();
     _amount.dispose();
     super.dispose();
   }
@@ -665,7 +694,56 @@ class _KhataQrTabState extends State<_KhataQrTab> {
 
   /// A new ref each time the QR's meaning changes, so two scans are never
   /// recorded against the same request.
-  void _rotate() => _ref = _newRef();
+  void _rotate() {
+    _ref = _newRef();
+    _remotePayload = null;
+    _remoteRef = null;
+    _remoteError = null;
+    _requestRemote();
+  }
+
+  /// Ask the backend for a code. Debounced, because the amount field changes
+  /// on every keystroke and each call creates a request server-side.
+  void _requestRemote() {
+    _debounce?.cancel();
+    final s = context.read<AppState>();
+    if (!s.cfg.apiLive) return;
+
+    _debounce = Timer(const Duration(milliseconds: 600), () async {
+      if (!mounted) return;
+      final customer = _customerId == null ? null : s.customerById(_customerId!);
+      final fixed = _mode == AmountMode.fixed;
+      final amount = fixed
+          ? (_value ??
+              (_purpose == KhataPurpose.repay ? customer?.outstanding : null))
+          : null;
+
+      // Fixed mode with no figure yet is not a request worth making.
+      if (fixed && (amount == null || amount <= 0)) return;
+
+      setState(() {
+        _fetching = true;
+        _remoteError = null;
+      });
+
+      final res = await s.createKhataQr(
+        purpose: _purpose == KhataPurpose.credit ? 'credit' : 'repay',
+        amount: amount,
+        customerId: customer?.id,
+      );
+
+      if (!mounted) return;
+      setState(() {
+        _fetching = false;
+        if (res.ok && res.value!.qrText.isNotEmpty) {
+          _remotePayload = res.value!.qrText;
+          _remoteRef = res.value!.ref;
+        } else {
+          _remoteError = res.offline ? null : res.error;
+        }
+      });
+    });
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -680,17 +758,20 @@ class _KhataQrTabState extends State<_KhataQrTab> {
             (_purpose == KhataPurpose.repay ? customer?.outstanding : null))
         : null;
 
-    final payload = QrPayloads.khata(
-      ref: _ref,
-      mode: _mode,
-      purpose: _purpose,
-      merchantName: s.merchant.shopName,
-      merchantId: s.merchant.id,
-      customerId: customer?.id,
-      customerName: customer?.name,
-      amount: effective,
-      vpa: s.cfg.upiVpa.isNotEmpty ? s.cfg.upiVpa : s.merchant.upiId,
-    );
+    // Backend code when it issued one, locally built code otherwise, so an
+    // offline build still demonstrates the whole flow.
+    final payload = _remotePayload ??
+        QrPayloads.khata(
+          ref: _ref,
+          mode: _mode,
+          purpose: _purpose,
+          merchantName: s.merchant.shopName,
+          merchantId: s.merchant.id,
+          customerId: customer?.id,
+          customerName: customer?.name,
+          amount: effective,
+          vpa: s.cfg.upiVpa.isNotEmpty ? s.cfg.upiVpa : s.merchant.upiId,
+        );
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 4, 20, 32),
@@ -755,7 +836,15 @@ class _KhataQrTabState extends State<_KhataQrTab> {
               label: _purpose == KhataPurpose.repay
                   ? 'Amount being repaid'
                   : 'Value of goods taken',
-              onChanged: (_) => setState(() {}),
+              onChanged: (_) {
+                // A different amount is a different request, so the issued
+                // code has to be replaced rather than reused.
+                setState(() {
+                  _remotePayload = null;
+                  _remoteRef = null;
+                });
+                _requestRemote();
+              },
             ),
           ),
           if (_purpose == KhataPurpose.repay &&
@@ -810,7 +899,9 @@ class _KhataQrTabState extends State<_KhataQrTab> {
               borderRadius: BorderRadius.circular(8),
             ),
             child: Text(
-              'REF ${QrPayloads.shortRef(_ref)}',
+              _fetching
+                  ? 'ISSUING…'
+                  : 'REF ${QrPayloads.shortRef(_remoteRef ?? _ref)}',
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 11,
@@ -822,6 +913,34 @@ class _KhataQrTabState extends State<_KhataQrTab> {
             ),
           ),
         ),
+        // Says plainly whether this code is one the backend will recognise.
+        // A merchant printing a code that resolves nowhere is the kind of
+        // failure that only shows up in front of a customer.
+        if (s.cfg.apiLive) ...[
+          const SizedBox(height: 10),
+          _pill(
+            _remotePayload != null
+                ? 'Registered with the backend — a scan comes to you for approval'
+                : _remoteError != null
+                    ? 'Backend did not issue a code: $_remoteError'
+                    : 'Waiting for the backend to issue a code',
+            _remotePayload != null
+                ? AppColors.successTint
+                : _remoteError != null
+                    ? AppColors.dangerTint
+                    : AppColors.canvas,
+            _remotePayload != null
+                ? AppColors.success
+                : _remoteError != null
+                    ? AppColors.danger
+                    : AppColors.inkSoft,
+            _remotePayload != null
+                ? Icons.cloud_done_rounded
+                : _remoteError != null
+                    ? Icons.cloud_off_rounded
+                    : Icons.cloud_sync_rounded,
+          ),
+        ],
         const SizedBox(height: 16),
         Row(
           children: [

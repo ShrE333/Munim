@@ -3,6 +3,8 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../models/models.dart';
+import '../config/app_config.dart';
+import '../services/api_client.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
@@ -17,6 +19,162 @@ class PaymentsScreen extends StatefulWidget {
 class _PaymentsScreenState extends State<PaymentsScreen> {
   int _filter = 0;
   static const _filters = ['All', 'UPI', 'Card', 'Wallet', 'Failed', 'Refunds'];
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _loadLinks());
+  }
+
+  /// Payment links the backend has sent out, and whether the money arrived.
+  ///
+  /// A link that was paid outside it — cash at the counter, a direct UPI
+  /// transfer — still has to be closed off, or the customer keeps being chased
+  /// for money they already handed over. **Mark as received** is that escape
+  /// hatch, and it is the single most important button on this screen.
+  List<PaymentLink> _links = const [];
+  bool _loadingLinks = false;
+  final _settling = <String>{};
+
+  Future<void> _loadLinks() async {
+    if (!AppConfig.instance.apiLive) return;
+    setState(() => _loadingLinks = true);
+    final res = await ApiClient.instance.payments();
+    if (!mounted) return;
+    setState(() {
+      _loadingLinks = false;
+      if (res.ok) _links = res.value!;
+    });
+  }
+
+  Widget _linksSection() {
+    final pending = _links.where((l) => !l.isPaid).toList();
+    if (pending.isEmpty) {
+      if (!_loadingLinks) return const SizedBox.shrink();
+      return const Padding(
+        padding: EdgeInsets.all(16),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+
+    final total = pending.fold<double>(0, (sum, l) => sum + l.amount);
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.link_rounded, size: 17, color: AppColors.warn),
+              const SizedBox(width: 8),
+              Text(
+                'Awaiting payment · ${money0.format(total)}',
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.ink,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          for (final l in pending) ...[
+            PCard(
+              padding: const EdgeInsets.all(13),
+              child: Row(
+                children: [
+                  Initials(l.customerName, size: 36),
+                  const SizedBox(width: 11),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          l.customerName,
+                          style: const TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.ink,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '${money0.format(l.amount)} · ${l.status}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.inkSoft,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (_settling.contains(l.id))
+                    const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  else
+                    TextButton(
+                      onPressed: () => _markPaid(l),
+                      child: const Text('Mark as received'),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 9),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _markPaid(PaymentLink l) async {
+    final via = await showDialog<String>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('How did ${l.customerName} pay?'),
+        content: Text(
+          '${money0.format(l.amount)} will be recorded against their khata '
+          'and Munim will stop chasing it.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(c),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(c, 'cash'),
+            child: const Text('Cash'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(c, 'upi'),
+            child: const Text('UPI'),
+          ),
+        ],
+      ),
+    );
+    if (via == null || !mounted) return;
+
+    setState(() => _settling.add(l.id));
+    final res = await ApiClient.instance.markPaid(l.id, via: via);
+    if (!mounted) return;
+    setState(() => _settling.remove(l.id));
+
+    if (res.ok) {
+      await _loadLinks();
+      if (mounted) await context.read<AppState>().refreshFromBackend();
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: Text(res.ok
+            ? '${money0.format(l.amount)} received from ${l.customerName}'
+            : 'Could not update — ${res.error}'),
+      ));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -45,21 +203,32 @@ class _PaymentsScreenState extends State<PaymentsScreen> {
       appBar: AppBar(
         title: const Text('Payments'),
         actions: [
-          IconButton(
-            tooltip: 'Simulate a payment',
-            onPressed: () {
-              s.simulateIncomingPayment();
-              ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('New payment received')),
-              );
-            },
-            icon: const Icon(Icons.add_circle_outline_rounded),
-          ),
+          if (s.cfg.apiLive)
+            IconButton(
+              tooltip: 'Refresh',
+              onPressed: () {
+                _loadLinks();
+                s.refreshFromBackend();
+              },
+              icon: const Icon(Icons.refresh_rounded),
+            )
+          else
+            IconButton(
+              tooltip: 'Simulate a payment',
+              onPressed: () {
+                s.simulateIncomingPayment();
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('New payment received')),
+                );
+              },
+              icon: const Icon(Icons.add_circle_outline_rounded),
+            ),
         ],
       ),
       body: Column(
         children: [
           _summary(s),
+          _linksSection(),
           Container(
             color: Colors.white,
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),

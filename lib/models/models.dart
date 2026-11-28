@@ -198,6 +198,9 @@ class Customer {
   int get unconfirmedCount => entries.where((e) => !e.customerConfirmed).length;
 
   Customer copyWith({
+    String? name,
+    String? phone,
+    String? language,
     List<UdhaarEntry>? entries,
     List<Repayment>? repayments,
     UdhaarState? state,
@@ -206,12 +209,16 @@ class Customer {
     int? remindersSentThisWeek,
     DateTime? lastContactedAt,
     bool? consentGiven,
+    /// Promise dates have to be removable, not just replaceable — a customer
+    /// who breaks a promise has none. A null `promiseDate` cannot express
+    /// that on its own, since null means "leave it alone".
+    bool clearPromise = false,
   }) =>
       Customer(
         id: id,
-        name: name,
-        phone: phone,
-        language: language,
+        name: name ?? this.name,
+        phone: phone ?? this.phone,
+        language: language ?? this.language,
         riskBand: riskBand,
         paydayDayOfMonth: paydayDayOfMonth,
         avgDaysLate: avgDaysLate,
@@ -220,7 +227,7 @@ class Customer {
         dueDate: dueDate ?? this.dueDate,
         state: state ?? this.state,
         consentGiven: consentGiven ?? this.consentGiven,
-        promiseDate: promiseDate ?? this.promiseDate,
+        promiseDate: clearPromise ? null : (promiseDate ?? this.promiseDate),
         remindersSentThisWeek:
             remindersSentThisWeek ?? this.remindersSentThisWeek,
         lastContactedAt: lastContactedAt ?? this.lastContactedAt,

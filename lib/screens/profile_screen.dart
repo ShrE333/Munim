@@ -6,10 +6,14 @@ import '../services/guardrails.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
+import 'approvals_screen.dart';
 import 'dev_settings_screen.dart';
+import 'forecast_screen.dart';
 import 'loans_screen.dart';
 import 'qr_screen.dart';
+import 'requests_screen.dart';
 import 'scan_screen.dart';
+import 'shop_settings_screen.dart';
 import 'settlements_screen.dart';
 
 class ProfileScreen extends StatelessWidget {
@@ -195,6 +199,25 @@ class ProfileScreen extends StatelessWidget {
               ],
             ),
           ),
+          const SectionHeader('Run the shop', icon: Icons.storefront_rounded),
+          PCard(
+            padding: EdgeInsets.zero,
+            child: Column(
+              children: [
+                _link(context, Icons.verified_outlined, 'Khata approvals',
+                    const ApprovalsScreen()),
+                const Divider(indent: 56),
+                _link(context, Icons.chat_bubble_outline_rounded,
+                    'Customer requests', const RequestsScreen()),
+                const Divider(indent: 56),
+                _link(context, Icons.insights_rounded, 'Sales forecast',
+                    const ForecastScreen()),
+                const Divider(indent: 56),
+                _link(context, Icons.tune_rounded, 'Shop settings',
+                    const ShopSettingsScreen()),
+              ],
+            ),
+          ),
           const SectionHeader('Business'),
           PCard(
             padding: EdgeInsets.zero,
@@ -235,7 +258,7 @@ class ProfileScreen extends StatelessWidget {
                         fontSize: 14.5, fontWeight: FontWeight.w700),
                   ),
                   subtitle: Text(
-                    'Paytm gateway, Grok chat, UPI handle · ${AppConfig.instance.modeLabel}',
+                    'Backend, Paytm gateway, UPI handle · ${AppConfig.instance.modeLabel}',
                     style: const TextStyle(fontSize: 12),
                   ),
                   trailing: const Icon(Icons.chevron_right_rounded,

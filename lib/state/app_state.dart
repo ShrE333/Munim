@@ -8,11 +8,10 @@ import '../config/app_config.dart';
 import '../data/mock_data.dart';
 import '../data/munim_db.dart';
 import '../models/models.dart';
-import '../services/grok_service.dart';
+
 import '../services/guardrails.dart';
+import '../services/api_client.dart';
 import '../services/munim_brain.dart';
-import '../services/neon_sync.dart';
-import '../services/paytm_gateway.dart';
 import '../services/qr_payloads.dart';
 import '../services/scheduler.dart';
 import '../services/voice_service.dart';
@@ -33,24 +32,46 @@ class AppState extends ChangeNotifier {
   }
 
   final _db = MunimDb.instance;
-  final _grok = GrokService.instance;
   final cfg = AppConfig.instance;
-  final gateway = PaytmGateway.instance;
-  final neon = NeonSync.instance;
+  final api = ApiClient.instance;
 
   bool _dbReady = false;
   bool get dbReady => _dbReady;
 
-  /// True once this device has agreed a book with Neon — either adopted the
-  /// shared one or seeded it. The UI shows this so a demo never implies cloud
-  /// state it does not have.
-  bool _cloudReady = false;
-  bool get cloudReady => _cloudReady;
+  /// True once the backend has answered at least once. The UI shows this, so
+  /// a demo never implies server state it does not have.
+  bool _apiReady = false;
+  bool get apiReady => _apiReady;
 
-  String? _cloudNote;
-  String? get cloudNote => _cloudNote;
+  String? _apiNote;
+  String? get apiNote => _apiNote;
 
-  Timer? _cloudDebounce;
+  /// Backend-owned state. Null until a call succeeds, which is how screens
+  /// know to fall back to the local book rather than render zeroes.
+  DashboardSummary? _dashboard;
+  DashboardSummary? get dashboard => _dashboard;
+
+  ShopSettings? _shop;
+  ShopSettings? get shop => _shop;
+
+  List<KhataRequest> _approvals = const [];
+  List<KhataRequest> get approvals => List.unmodifiable(_approvals);
+
+  List<AvailabilityRequest> _openRequests = const [];
+  List<AvailabilityRequest> get openRequests =>
+      List.unmodifiable(_openRequests);
+
+  List<QueueEntry> _remoteQueue = const [];
+  List<QueueEntry> get remoteQueue => List.unmodifiable(_remoteQueue);
+
+  List<CallRecord> _calls = const [];
+  List<CallRecord> get calls => List.unmodifiable(_calls);
+
+  final List<ApiEvent> _events = [];
+  List<ApiEvent> get events => List.unmodifiable(_events.reversed);
+
+  Timer? _eventTimer;
+  int _lastEventId = 0;
 
   /// Opens the database, seeding it on first launch from the demo book that
   /// is already in memory. After this the app reads and writes real rows.
@@ -80,93 +101,226 @@ class AppState extends ChangeNotifier {
 
     // Deliberately not awaited: the app is already usable, and a slow or dead
     // network must never hold up the first screen.
-    unawaited(syncWithCloud());
+    unawaited(refreshFromBackend());
+    startEventPolling();
   }
 
-  /// Reconcile this device with the shared book on Neon.
+  /// Pull everything the backend owns.
   ///
-  /// First device to arrive seeds the cloud; every device after that adopts
-  /// what is already there. Pulled rows go through the local store rather than
-  /// straight into memory, so MunimDb's existing mappers remain the only code
-  /// that interprets a row.
-  Future<void> syncWithCloud() async {
-    if (!_dbReady || !cfg.neonLive) return;
-    try {
-      final counts = await neon.counts();
-      if (counts.isEmpty) {
-        _cloudNote = neon.lastError ?? 'Could not reach Neon';
-        notifyListeners();
-        return;
-      }
-
-      if ((counts['customers'] ?? 0) == 0) {
-        final log = await neon.pushSnapshot(await _db.snapshot());
-        _cloudNote = 'Seeded the shared book · ${log.length} table(s)';
-      } else {
-        var pulled = 0;
-        for (final t in MunimDb.syncTables) {
-          final rows = await neon.pull(t);
-          if (rows.isNotEmpty) pulled += await _db.ingest(t, rows);
-        }
-        _customers = await _db.customers();
-        _txns = await _db.txns();
-        _settlements = await _db.settlements();
-        _dayStats = MockData.dayStats(_txns);
-        _cloudNote = 'Loaded the shared book · $pulled row(s)';
-      }
-      _cloudReady = true;
+  /// The local book stays on screen until a call actually succeeds, so a
+  /// missing or half-built backend degrades to the offline demo instead of an
+  /// empty app. Each section is independent: `/api/forecast` returning 404
+  /// must not stop the dashboard loading.
+  Future<void> refreshFromBackend() async {
+    if (!cfg.apiLive) {
+      _apiNote = 'No backend configured — running on this device';
       notifyListeners();
-    } catch (e) {
-      // Same contract as the local store: the book on screen still works,
-      // it just is not shared.
-      debugPrint('Neon sync failed, staying local: $e');
-      _cloudNote = 'Working offline — $e';
-      notifyListeners();
+      return;
     }
+
+    final dash = await api.dashboard();
+    if (dash.ok) _dashboard = dash.value;
+
+    final shopRes = await api.shop();
+    if (shopRes.ok) {
+      _shop = shopRes.value;
+      // The backend is the authority on whether the agent runs unattended.
+      _autopilot = _shop!.autoMode;
+    }
+
+    final cust = await api.customers();
+    if (cust.ok && cust.value!.isNotEmpty) {
+      _adoptRemoteCustomers(cust.value!);
+      // Cache what the server said, so a restart with no network opens on the
+      // real book rather than the seeded demo one.
+      _persist(() async {
+        for (final c in _customers) {
+          await _db.upsertCustomer(c);
+        }
+      });
+    }
+
+    final appr = await api.khataRequests();
+    if (appr.ok) _approvals = appr.value!;
+
+    final reqs = await api.requests();
+    if (reqs.ok) _openRequests = reqs.value!;
+
+    final q = await api.queue();
+    if (q.ok) _remoteQueue = q.value!;
+
+    final c = await api.calls();
+    if (c.ok) _calls = c.value!;
+
+    _apiReady = dash.ok || cust.ok;
+    _apiNote = _apiReady
+        ? 'Synced at ${_clock(DateTime.now())}'
+        : 'Backend unreachable — ${api.lastError ?? "unknown"}';
+    notifyListeners();
   }
 
-  void _persist(Future<void> Function() write) {
-    if (!_dbReady) return;
-    unawaited(
-      write()
-          .catchError((Object e) => debugPrint('db write: $e'))
-          .whenComplete(_scheduleCloudPush),
-    );
-  }
-
-  /// Mirror to Neon shortly after a local write settles.
+  /// Merge the backend's view of a customer onto the local record.
   ///
-  /// Every mutation already funnels through [_persist], so hooking here covers
-  /// all of them and no new call site can forget to sync. The debounce
-  /// collapses a burst — running the whole agent queue, say — into one upload,
-  /// and the whole demo book is a few hundred rows, so pushing a full snapshot
-  /// is cheaper than tracking per-row dirty state.
-  void _scheduleCloudPush() {
-    if (!cfg.neonLive) return;
-    _cloudDebounce?.cancel();
-    _cloudDebounce = Timer(const Duration(seconds: 2), () async {
-      if (!_dbReady || neon.busy) return;
-      final log = await neon.pushSnapshot(await _db.snapshot());
-      debugPrint('Neon push: ${log.join(' | ')}');
-      _cloudNote = neon.lastError == null
-          ? 'Synced at ${_clock(DateTime.now())}'
-          : 'Sync failed — ${neon.lastError}';
+  /// The contract sends a flat balance and days overdue, not the entry and
+  /// repayment history the local model carries, so a wholesale replace would
+  /// throw away the ledger the Khata screens read. Instead the authoritative
+  /// fields are copied over and anything the backend does not send is kept.
+  void _adoptRemoteCustomers(List<ApiCustomer> remote) {
+    final byId = {for (final r in remote) r.id: r};
+
+    _customers = [
+      for (final local in _customers)
+        if (byId.containsKey(local.id))
+          _applyRemote(local, byId.remove(local.id)!)
+        else
+          local,
+      // Customers the backend knows about and this device does not, e.g.
+      // added from another phone or created by an approved khata request.
+      ...byId.values.map(_customerFromRemote),
+    ];
+  }
+
+  Customer _applyRemote(Customer local, ApiCustomer r) => local.copyWith(
+        name: r.name,
+        phone: r.phone,
+        language: r.language,
+        state: r.state,
+        consentGiven: r.consentGiven,
+        promiseDate: r.promiseDate,
+        clearPromise: r.promiseDate == null,
+      );
+
+  Customer _customerFromRemote(ApiCustomer r) => Customer(
+        id: r.id,
+        name: r.name,
+        phone: r.phone,
+        language: r.language,
+        riskBand: 1,
+        paydayDayOfMonth: 7,
+        avgDaysLate: r.daysOverdue.toDouble(),
+        entries: [
+          // The backend reports a balance, not a history. One synthetic entry
+          // keeps the balance truthful on screen; opening the customer fetches
+          // the real ledger from /api/customers/{id}.
+          if (r.outstanding > 0)
+            UdhaarEntry(
+              id: 'remote-${r.id}',
+              amount: r.outstanding,
+              at: DateTime.now(),
+              items: 'Recorded on another device',
+              customerConfirmed: true,
+            ),
+        ],
+        repayments: const [],
+        dueDate: DateTime.now().subtract(Duration(days: r.daysOverdue)),
+        state: r.state,
+        consentGiven: r.consentGiven,
+        promiseDate: r.promiseDate,
+      );
+
+  /// Fetch one customer's real ledger, replacing the synthetic placeholder.
+  Future<void> loadCustomerDetail(String id) async {
+    final res = await api.customer(id);
+    if (!res.ok) return;
+    final d = res.value!;
+    final i = _customers.indexWhere((c) => c.id == id);
+    if (i < 0) return;
+    _customers[i] = _applyRemote(_customers[i], d.customer).copyWith(
+      entries: d.entries,
+      repayments: d.repayments,
+    );
+    notifyListeners();
+  }
+
+  // ───────────────────── live updates ─────────────────────
+
+  /// Poll the backend for things it did without being asked — an approved
+  /// khata request, a finished call, an incoming payment. Without this the
+  /// app only ever learns about its own actions.
+  void startEventPolling() {
+    _eventTimer?.cancel();
+    if (!cfg.apiLive) return;
+
+    // Find the current head before polling. `after: -1` returns only the
+    // newest event, so a fresh session starts from now instead of replaying
+    // the whole history as though it had all just happened.
+    if (_lastEventId == 0) unawaited(_seekEventHead());
+
+    _eventTimer = Timer.periodic(AppConfig.eventPollInterval, (_) async {
+      final res = await api.events(after: _lastEventId);
+      if (!res.ok || res.value!.isEmpty) return;
+
+      final fresh = res.value!;
+      _events.addAll(fresh);
+      _lastEventId = fresh.map((e) => e.id).reduce((a, b) => a > b ? a : b);
+
+      // An event means server state moved, so re-read the parts that matter.
+      // Narrowed by event type to avoid refetching everything every 3s.
+      final types = fresh.map((e) => e.type).toSet();
+      if (types.any((t) => t.contains('khata') || t.contains('approval'))) {
+        final r = await api.khataRequests();
+        if (r.ok) _approvals = r.value!;
+      }
+      if (types.any((t) => t.contains('request') || t.contains('inquiry'))) {
+        final r = await api.requests();
+        if (r.ok) _openRequests = r.value!;
+      }
+      if (types.any((t) => t.contains('call'))) {
+        final r = await api.calls();
+        if (r.ok) _calls = r.value!;
+      }
+      if (types.any((t) => t.contains('payment') || t.contains('repay'))) {
+        final d = await api.dashboard();
+        if (d.ok) _dashboard = d.value;
+        final c = await api.customers();
+        if (c.ok && c.value!.isNotEmpty) _adoptRemoteCustomers(c.value!);
+      }
       notifyListeners();
     });
   }
 
-  /// This device's rows, for the "Upload my book" button in Developer
-  /// settings. Empty when the local store never opened, so the caller gets an
-  /// honest "nothing to send" rather than a silent no-op.
-  Future<Map<String, List<Map<String, Object?>>>> localSnapshot() async =>
-      _dbReady ? _db.snapshot() : const {};
+  /// Ask the backend for the newest event and start from there.
+  Future<void> _seekEventHead() async {
+    final head = await api.events(after: -1);
+    if (head.ok && head.value!.isNotEmpty) {
+      _lastEventId = head.value!.map((e) => e.id).reduce((a, b) => a > b ? a : b);
+    }
+  }
+
+  void stopEventPolling() {
+    _eventTimer?.cancel();
+    _eventTimer = null;
+  }
+
+  /// Called when the backend URL or key changes, so a correction in Developer
+  /// settings takes effect without restarting the app.
+  Future<void> reconnect() async {
+    _apiReady = false;
+    _lastEventId = 0;
+    _events.clear();
+    await refreshFromBackend();
+    startEventPolling();
+  }
+
+
+  /// Write through to the local store.
+  ///
+  /// The local store is a cache now, not a mirror to upload. Nothing here
+  /// pushes to the cloud: the backend owns the shared ledger, and a
+  /// snapshot upload from the app would overwrite rows the backend wrote —
+  /// an approved khata entry, a payment, a call result — with stale copies.
+  /// Writes that must reach the server go through [api] explicitly.
+  void _persist(Future<void> Function() write) {
+    if (!_dbReady) return;
+    unawaited(write().catchError((Object e) => debugPrint('db write: $e')));
+  }
 
   static String _clock(DateTime t) =>
       '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
 
   @override
   void dispose() {
-    _cloudDebounce?.cancel();
+    _eventTimer?.cancel();
     super.dispose();
   }
 
@@ -282,10 +436,126 @@ class AppState extends ChangeNotifier {
 
   // ───────────────────────── Settings ─────────────────────────
 
+  /// Automatic mode. The backend owns this, so the switch writes through to
+  /// `PATCH /api/shop` — otherwise the agent would keep acting unattended
+  /// after the merchant turned it off on screen.
   void setAutopilot(bool v) {
     _autopilot = v;
     notifyListeners();
+    if (!cfg.apiLive) return;
+    unawaited(api.updateShop(autoMode: v).then((r) {
+      if (r.ok) {
+        _shop = r.value;
+      } else {
+        // Put the switch back rather than let it lie about server state.
+        _autopilot = !v;
+        _apiNote = 'Could not set automatic mode — ${r.error}';
+      }
+      notifyListeners();
+    }));
   }
+
+  // ───────────────────── backend actions ─────────────────────
+
+  /// Hand the whole collection queue to the backend. Returns a line for the
+  /// snackbar, so the caller does not have to interpret the result.
+  Future<String> runRemoteQueue() async {
+    if (!cfg.apiLive) return 'No backend configured';
+    final r = await api.runQueue();
+    if (!r.ok) return 'Could not start the queue — ${r.error}';
+    _lastRun = r.value;
+    await refreshFromBackend();
+    return r.value!.summary;
+  }
+
+  /// The last queue run, so the Queue tab can show who was skipped and why
+  /// rather than just a count in a snackbar that disappears.
+  QueueRun? _lastRun;
+  QueueRun? get lastRun => _lastRun;
+
+  /// Call one customer now.
+  Future<String> callCustomerNow(String customerId) async {
+    if (!cfg.apiLive) return 'No backend configured';
+    final r = await api.callCustomer(customerId);
+    if (!r.ok) return 'Could not place the call — ${r.error}';
+    final c = await api.calls();
+    if (c.ok) _calls = c.value!;
+    notifyListeners();
+    return 'Calling ${r.value!.customerName}…';
+  }
+
+  /// Approve a khata request, optionally correcting the amount first. The
+  /// backend writes it into the ledger; the app just re-reads.
+  Future<String> approveKhataRequest(String ref, {double? amount}) async {
+    final r = await api.approveKhata(ref, amount: amount);
+    if (!r.ok) return 'Could not approve — ${r.error}';
+    await _refreshApprovalsAndBook();
+    return 'Approved ₹${(amount ?? r.value!.amount).toStringAsFixed(0)} '
+        'for ${r.value!.customerName}';
+  }
+
+  Future<String> rejectKhataRequest(String ref) async {
+    final r = await api.rejectKhata(ref);
+    if (!r.ok) return 'Could not reject — ${r.error}';
+    await _refreshApprovalsAndBook();
+    return 'Rejected the request from ${r.value!.customerName}';
+  }
+
+  Future<void> _refreshApprovalsAndBook() async {
+    final a = await api.khataRequests();
+    if (a.ok) _approvals = a.value!;
+    final c = await api.customers();
+    if (c.ok && c.value!.isNotEmpty) _adoptRemoteCustomers(c.value!);
+    final d = await api.dashboard();
+    if (d.ok) _dashboard = d.value;
+    notifyListeners();
+  }
+
+  /// Answer a customer's availability question.
+  Future<String> replyToRequest(
+    String id, {
+    required bool available,
+    DateTime? readyDate,
+    int? readyInDays,
+    int? readyInMinutes,
+    String? note,
+  }) async {
+    final r = await api.replyToRequest(
+      id,
+      available: available,
+      readyDate: readyDate,
+      readyInDays: readyInDays,
+      readyInMinutes: readyInMinutes,
+      note: note,
+    );
+    if (!r.ok) return 'Could not send the reply — ${r.error}';
+    final open = await api.requests();
+    if (open.ok) _openRequests = open.value!;
+    notifyListeners();
+
+    final who = r.value!.request.customerName;
+    // A reply the backend accepted but could not deliver is worth saying out
+    // loud: the merchant would otherwise assume the customer has an answer.
+    if (!r.value!.customerInformed) {
+      return 'Saved, but $who could not be reached on WhatsApp';
+    }
+    return available
+        ? 'Told $who it is available'
+        : 'Told $who it is not available';
+  }
+
+  /// Ask the backend for a Khata QR. The backend owns the payload now, so a
+  /// scan resolves against a request it knows about.
+  Future<ApiResult<KhataQr>> createKhataQr({
+    required String purpose,
+    double? amount,
+    String? customerId,
+  }) =>
+      api.createKhataQr(
+        purpose: purpose,
+        amount: amount,
+        customerId: customerId,
+      );
 
   void setVoiceReplies(bool v) {
     _voiceReplies = v;
@@ -417,9 +687,9 @@ class AppState extends ChangeNotifier {
     _munimThinking = true;
     notifyListeners();
 
-    // With Grok live the network round-trip is the pause. Without it, a
+    // With a backend the network round-trip is the pause. Without it, a
     // deliberate beat so the agent reads as reasoning, not a lookup table.
-    if (!_grok.live) {
+    if (!cfg.apiLive) {
       await Future<void>.delayed(
           Duration(milliseconds: 520 + Random().nextInt(420)));
     }
@@ -459,63 +729,56 @@ class AppState extends ChangeNotifier {
     }
   }
 
-  String? _lastGrokError;
+  String? _lastAssistantError;
 
-  /// Non-null when the last Grok call failed, so the UI can say the answer
-  /// came from the offline brain instead of silently pretending otherwise.
-  String? get lastGrokError => _lastGrokError;
+  /// Non-null when the last backend assistant call failed, so the UI can say
+  /// the answer came from the offline brain instead of pretending otherwise.
+  String? get lastAssistantError => _lastAssistantError;
 
-  bool get grokLive => _grok.live;
+  bool get assistantLive => cfg.apiLive;
 
-  /// Routes a general question. Grok writes the prose when a key is present;
-  /// the deterministic router still picks the attachment card and the quick
-  /// replies, so the rich UI works either way.
+  /// The action hint the backend returned with its last reply, if any — a
+  /// suggestion of which screen to open next.
+  String? _lastAssistantAction;
+  String? get lastAssistantAction => _lastAssistantAction;
+
+  /// Routes a general question.
+  ///
+  /// The backend writes the prose via `POST /api/assistant`, where the model
+  /// and its key now live — the app no longer carries an LLM key of its own.
+  /// The deterministic router still picks the attachment card and the quick
+  /// replies, so the rich UI works either way, and a backend that is down or
+  /// not yet built falls through to the offline brain rather than failing.
   Future<MunimReply> _answer(String text) async {
     final local = brain.respond(text);
 
-    if (!_grok.live) return local;
+    if (!cfg.apiLive) return local;
 
-    final r = await _grok.ask(
-      userMessage: text,
-      history: _grokHistory(),
-      shopName: _merchant.shopName,
-      ownerName: _merchant.ownerName,
-    );
+    final r = await api.assistant(text, language: _merchant.preferredLanguage);
 
-    if (r.ok && r.text.trim().isNotEmpty) {
-      _lastGrokError = null;
+    if (r.ok && r.value!.reply.trim().isNotEmpty) {
+      _lastAssistantError = null;
+      _lastAssistantAction = r.value!.action;
       return MunimReply(
-        text: r.text.trim(),
-        toolTrace: r.toolTrace,
+        text: r.value!.reply.trim(),
+        toolTrace: ['POST /api/assistant'],
         quickReplies: local.quickReplies,
         attachment: local.attachment,
         attachmentRef: local.attachmentRef,
       );
     }
 
-    // Key wrong, rate limited, offline — fall back and keep the demo moving.
-    _lastGrokError = r.error;
+    // Unreachable, rejected, or not implemented yet — fall back and keep the
+    // demo moving.
+    _lastAssistantError = r.error;
+    _lastAssistantAction = null;
     return MunimReply(
       text: local.text,
-      toolTrace: [...r.toolTrace, 'grok.failed(${r.error}) → local brain'],
+      toolTrace: ['POST /api/assistant failed (${r.error}) → local brain'],
       quickReplies: local.quickReplies,
       attachment: local.attachment,
       attachmentRef: local.attachmentRef,
     );
-  }
-
-  /// Last few turns, so follow-up questions like "and Ramesh?" make sense.
-  List<GrokTurn> _grokHistory({int turns = 8}) {
-    final recent = _chat.length <= turns
-        ? _chat
-        : _chat.sublist(_chat.length - turns);
-    return recent
-        .where((m) => m.text.trim().isNotEmpty)
-        .map((m) => GrokTurn(
-              m.speaker == Speaker.merchant ? 'user' : 'assistant',
-              m.text,
-            ))
-        .toList();
   }
 
   MunimReply _runQueueReply() {
@@ -632,18 +895,18 @@ class AppState extends ChangeNotifier {
     _actions.insert(0, action);
     notifyListeners();
 
-    // Resolve it shortly after, so the feed visibly moves during a demo.
-    Timer(Duration(milliseconds: 2600 + Random().nextInt(2200)), () {
-      final i = _actions.indexWhere((a) => a.id == action.id);
-      if (i == -1) return;
-      final outcome = MunimBrain.simulateOutcome(c, channel);
-      _actions[i] = _actions[i].copyWith(
-        status: outcome.contains('Escalated') ? ActionStatus.escalated : ActionStatus.done,
-        outcome: outcome,
-      );
-      _applyOutcome(c, outcome);
-      notifyListeners();
-    });
+    // With a backend, the real outcome arrives through /api/calls and the
+    // event poll — the app does not invent what a customer said. Without one,
+    // the action simply stays queued; an offline build shows the plan and the
+    // guardrails, not a fabricated reply.
+    if (cfg.apiLive) {
+      unawaited(api.calls().then((r) {
+        if (r.ok) {
+          _calls = r.value!;
+          notifyListeners();
+        }
+      }));
+    }
   }
 
   /// Run one customer's follow-up immediately (from the Khata screen).
@@ -676,59 +939,45 @@ class AppState extends ChangeNotifier {
   }
 
   /// Fold a simulated outcome back into the khata so numbers stay coherent.
-  void _applyOutcome(Customer c, String outcome) {
-    final i = _customers.indexWhere((x) => x.id == c.id);
-    if (i == -1) return;
-    final cur = _customers[i];
-
-    if (outcome.contains('Paid in full')) {
-      _customers[i] = cur.copyWith(
-        repayments: [
-          ...cur.repayments,
-          Repayment(
-            id: _uuid.v4(),
-            amount: cur.outstanding,
-            at: DateTime.now(),
-            via: 'Munim payment link',
-          ),
-        ],
-        state: UdhaarState.cleared,
-        lastContactedAt: DateTime.now(),
-        remindersSentThisWeek: cur.remindersSentThisWeek + 1,
-      );
-    } else if (outcome.contains('Part payment')) {
-      final part = (cur.outstanding * 0.4);
-      _customers[i] = cur.copyWith(
-        repayments: [
-          ...cur.repayments,
-          Repayment(
-            id: _uuid.v4(),
-            amount: part,
-            at: DateTime.now(),
-            via: 'Munim payment link',
-          ),
-        ],
-        state: UdhaarState.partPaid,
-        lastContactedAt: DateTime.now(),
-        remindersSentThisWeek: cur.remindersSentThisWeek + 1,
-      );
-    } else if (outcome.contains('Promised')) {
-      _customers[i] = cur.copyWith(
-        state: UdhaarState.promised,
-        promiseDate: DateTime.now().add(const Duration(days: 2)),
-        lastContactedAt: DateTime.now(),
-        remindersSentThisWeek: cur.remindersSentThisWeek + 1,
-      );
-    } else {
-      _customers[i] = cur.copyWith(
-        lastContactedAt: DateTime.now(),
-        remindersSentThisWeek: cur.remindersSentThisWeek + 1,
-      );
-    }
-    notifyListeners();
-  }
-
   // ───────────────────────── Khata mutations ─────────────────────────
+
+  /// Record goods taken on credit, through the backend when there is one.
+  ///
+  /// Written unconfirmed: an overdue entry the customer never confirmed is
+  /// never called about, so their own scan is what unlocks follow-up. Returns
+  /// a line for the snackbar.
+  Future<String> addUdhaarEntry({
+    required String customerId,
+    required double amount,
+    required String items,
+    required DateTime dueDate,
+    required String idempotencyKey,
+  }) async {
+    if (cfg.apiLive) {
+      final res = await api.addEntry(
+        customerId: customerId,
+        amount: amount,
+        items: items,
+        confirmed: false,
+        idempotencyKey: idempotencyKey,
+      );
+      if (!res.ok) return 'Could not save — ${res.error}';
+      await loadCustomerDetail(customerId);
+      final d = await api.dashboard();
+      if (d.ok) _dashboard = d.value;
+      notifyListeners();
+      return '${inr(amount)} added. Send the Udhaar QR to get it confirmed.';
+    }
+
+    addUdhaar(
+      customerId: customerId,
+      amount: amount,
+      items: items,
+      dueDate: dueDate,
+    );
+    return '${inr(amount)} added on this device. '
+        'Send the Udhaar QR to get it confirmed.';
+  }
 
   void addUdhaar({
     required String customerId,
@@ -807,6 +1056,36 @@ class AppState extends ChangeNotifier {
           purpose: purpose.wire,
           note: note,
         ));
+  }
+
+  /// Record money coming back, through the backend when there is one.
+  ///
+  /// [idempotencyKey] is minted once per form submission and reused on retry,
+  /// so a timeout cannot credit the same repayment twice — which would show
+  /// the customer as having paid more than they did.
+  Future<String> recordRepaymentRemote({
+    required String customerId,
+    required double amount,
+    required String via,
+    required String idempotencyKey,
+  }) async {
+    if (cfg.apiLive) {
+      final res = await api.addRepayment(
+        customerId: customerId,
+        amount: amount,
+        via: via,
+        idempotencyKey: idempotencyKey,
+      );
+      if (!res.ok) return 'Could not record it — ${res.error}';
+      await loadCustomerDetail(customerId);
+      final d = await api.dashboard();
+      if (d.ok) _dashboard = d.value;
+      notifyListeners();
+      return '${inr(amount)} received';
+    }
+
+    recordRepayment(customerId, amount, via);
+    return '${inr(amount)} received, recorded on this device';
   }
 
   void recordRepayment(String customerId, double amount, String via) {
@@ -902,47 +1181,61 @@ class AppState extends ChangeNotifier {
             '${inr(before)} tha, ab ${inr(after.outstanding)} baaki hai.';
   }
 
-  /// Creates a real order on the Paytm gateway (staging when configured,
-  /// local sandbox otherwise) and records it as a transaction.
-  Future<GatewayResult> createPaytmOrder({
+  /// Record a sale taken at the counter.
+  ///
+  /// Goes through the backend, which owns the payment integrations and tells
+  /// the soundbox to announce it. The app is not allowed to call Paytm (or
+  /// Bolna, WAHA or Sarvam) directly — a merchant key in a shipped binary is
+  /// a key anyone with the APK can extract and sign requests with.
+  ///
+  /// [idempotencyKey] must be minted once per form submission and reused on
+  /// retries, or a timeout followed by a retry books the sale twice.
+  Future<String> recordCounterSale({
     required double amount,
+    required String idempotencyKey,
     String? payerName,
-    String? note,
+    String? method,
   }) async {
-    final orderId = gateway.newOrderId();
-    final res = await gateway.initiateTransaction(
-      amount: amount,
-      orderId: orderId,
-      note: note,
-    );
-
-    if (res.ok) {
-      final t = Txn(
-        id: orderId,
-        payerName: payerName ?? 'QR Customer',
-        payerVpa: 'customer@paytm',
+    if (cfg.apiLive) {
+      final res = await api.recordSale(
         amount: amount,
-        at: DateTime.now(),
-        method: PayMethod.upi,
-        status: TxnStatus.success,
-        rrn: res.txnId ?? '${400000000000 + Random().nextInt(99999999)}',
-        settled: false,
-        note: note,
+        payerName: payerName,
+        method: method,
+        idempotencyKey: idempotencyKey,
       );
-      _txns.insert(0, t);
-      _dayStats = MockData.dayStats(_txns);
-      _persist(() => _db.insertTxn(t,
-          source: res.simulated ? 'sandbox' : 'paytm', orderId: orderId));
-      notifyListeners();
+      if (!res.ok) return 'Could not record the sale — ${res.error}';
 
-      if (_merchant.soundboxActive) {
-        unawaited(voice.speak(
-          'Paytm par ${amount.round()} rupaye prapt hue.',
-          language: 'Hindi',
-        ));
-      }
+      // Let the backend's own figures come back rather than guessing at them.
+      final d = await api.dashboard();
+      if (d.ok) _dashboard = d.value;
+      notifyListeners();
+      return '${inr(amount)} recorded';
     }
-    return res;
+
+    // Offline build: keep the ledger moving so the demo still works.
+    final t = Txn(
+      id: _uuid.v4(),
+      payerName: payerName ?? 'Counter Customer',
+      payerVpa: 'customer@upi',
+      amount: amount,
+      at: DateTime.now(),
+      method: PayMethod.upi,
+      status: TxnStatus.success,
+      rrn: '${400000000000 + Random().nextInt(99999999)}',
+      settled: false,
+    );
+    _txns.insert(0, t);
+    _dayStats = MockData.dayStats(_txns);
+    _persist(() => _db.insertTxn(t, source: 'local'));
+    notifyListeners();
+
+    if (_merchant.soundboxActive) {
+      unawaited(voice.speak(
+        'Paytm par ${amount.round()} rupaye prapt hue.',
+        language: 'Hindi',
+      ));
+    }
+    return '${inr(amount)} recorded on this device';
   }
 
   /// Simulate a customer paying at the counter, so the dashboard moves live.

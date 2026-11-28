@@ -8,8 +8,10 @@ import '../services/munim_brain.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
+import 'approvals_screen.dart';
 import 'loans_screen.dart';
 import 'qr_screen.dart';
+import 'requests_screen.dart';
 import 'settlements_screen.dart';
 import 'shell.dart';
 
@@ -24,8 +26,15 @@ class HomeScreen extends StatelessWidget {
       backgroundColor: AppColors.canvas,
       body: RefreshIndicator(
         onRefresh: () async {
-          s.simulateIncomingPayment();
-          await Future<void>.delayed(const Duration(milliseconds: 600));
+          // With a backend, a pull means "re-read the server". Without one it
+          // falls back to the local demo behaviour so the gesture still does
+          // something on an offline build.
+          if (s.cfg.apiLive) {
+            await s.refreshFromBackend();
+          } else {
+            s.simulateIncomingPayment();
+            await Future<void>.delayed(const Duration(milliseconds: 600));
+          }
         },
         child: CustomScrollView(
           physics: const AlwaysScrollableScrollPhysics(),
@@ -37,6 +46,7 @@ class HomeScreen extends StatelessWidget {
                 children: [
                   const SizedBox(height: 14),
                   _munimBriefing(context, s),
+                  _needsYou(context, s),
                   const SectionHeader('Quick actions'),
                   _quickActions(context, s),
                   const SectionHeader('Your money', icon: Icons.insights_rounded),
@@ -471,14 +481,64 @@ class HomeScreen extends StatelessWidget {
 
   // ───────────────────────── Money row ─────────────────────────
 
+  /// Things only the merchant can decide, surfaced before anything else.
+  ///
+  /// A khata entry waiting on approval is money not yet in the book, and a
+  /// customer's unanswered question is a sale walking out of the door. Both
+  /// are time-sensitive in a way the rest of the dashboard is not, so they sit
+  /// above it and disappear entirely when there is nothing to do.
+  Widget _needsYou(BuildContext context, AppState s) {
+    final approvals = s.dashboard?.pendingApprovals ?? s.approvals.length;
+    final requests = s.dashboard?.pendingRequests ?? s.openRequests.length;
+    if (approvals == 0 && requests == 0) return const SizedBox.shrink();
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Row(
+        children: [
+          if (approvals > 0)
+            Expanded(
+              child: _NeedsCard(
+                count: approvals,
+                label: approvals == 1 ? 'khata approval' : 'khata approvals',
+                icon: Icons.verified_outlined,
+                color: AppColors.warn,
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const ApprovalsScreen()),
+                ),
+              ),
+            ),
+          if (approvals > 0 && requests > 0) const SizedBox(width: 10),
+          if (requests > 0)
+            Expanded(
+              child: _NeedsCard(
+                count: requests,
+                label: requests == 1 ? 'customer asking' : 'customers asking',
+                icon: Icons.chat_bubble_outline_rounded,
+                color: AppColors.cyanDark,
+                onTap: () => Navigator.push(
+                  context,
+                  MaterialPageRoute(builder: (_) => const RequestsScreen()),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
   Widget _moneyRow(BuildContext context, AppState s) {
+    // Backend figures when it answers, local ledger when it does not, so the
+    // screen is never blank and never silently shows stale server numbers.
+    final d = s.dashboard;
     return Row(
       children: [
         Expanded(
           child: StatTile(
             label: 'Udhaar outstanding',
-            value: money0.format(s.totalOutstanding),
-            sub: '${s.overdueCount} overdue',
+            value: money0.format(d?.totalOutstanding ?? s.totalOutstanding),
+            sub: '${d?.overdueCount ?? s.overdueCount} overdue',
             icon: Icons.schedule_rounded,
             color: AppColors.warn,
             onTap: () => ShellNav.of(context)?.go(3),
@@ -751,6 +811,69 @@ class HomeScreen extends StatelessWidget {
               if (!ok) Pill(t.status.label, color: color, fontSize: 9.5),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+
+/// One tap to the thing that needs a decision. Big number, plain label, no
+/// chart — these are meant to be read and acted on, not studied.
+class _NeedsCard extends StatelessWidget {
+  const _NeedsCard({
+    required this.count,
+    required this.label,
+    required this.icon,
+    required this.color,
+    required this.onTap,
+  });
+
+  final int count;
+  final String label;
+  final IconData icon;
+  final Color color;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return PCard(
+      onTap: onTap,
+      padding: const EdgeInsets.all(14),
+      color: color.withValues(alpha: .09),
+      border: Border.all(color: color.withValues(alpha: .35)),
+      child: Row(
+        children: [
+          Icon(icon, size: 22, color: color),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '$count',
+                  style: TextStyle(
+                    fontSize: 21,
+                    fontWeight: FontWeight.w800,
+                    color: color,
+                    height: 1.05,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.ink,
+                    height: 1.3,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const Icon(Icons.chevron_right_rounded,
+              size: 20, color: AppColors.inkFaint),
         ],
       ),
     );

@@ -4,6 +4,7 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../models/models.dart';
+import '../services/api_client.dart';
 import '../services/scheduler.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
@@ -25,6 +26,11 @@ class _AddUdhaarScreenState extends State<AddUdhaarScreen> {
 
   Customer? _selected;
   bool _newCustomer = false;
+  bool _saving = false;
+
+  /// Minted once per submission and reused on retry, so a timeout followed by
+  /// a retry cannot record the same udhaar twice.
+  String? _saveKey;
   String _language = 'Marathi';
   int _payday = 1;
   DateTime? _due;
@@ -270,8 +276,17 @@ class _AddUdhaarScreenState extends State<AddUdhaarScreen> {
           ],
           const SizedBox(height: 26),
           ElevatedButton.icon(
-            onPressed: _canSave ? () => _save(s, due) : null,
-            icon: const Icon(Icons.qr_code_2_rounded, size: 19),
+            onPressed: (_canSave && !_saving) ? () => _save(s, due) : null,
+            icon: _saving
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      valueColor: AlwaysStoppedAnimation(Colors.white),
+                    ),
+                  )
+                : const Icon(Icons.qr_code_2_rounded, size: 19),
             label: const Text('Save and show Udhaar QR'),
           ),
           const SizedBox(height: 10),
@@ -294,7 +309,9 @@ class _AddUdhaarScreenState extends State<AddUdhaarScreen> {
     return _selected != null;
   }
 
-  void _save(AppState s, DateTime due) {
+  Future<void> _save(AppState s, DateTime due) async {
+    setState(() => _saving = true);
+
     final id = _newCustomer
         ? s.addCustomer(
             name: _newName.text.trim(),
@@ -304,22 +321,33 @@ class _AddUdhaarScreenState extends State<AddUdhaarScreen> {
           )
         : _selected!.id;
 
-    s.addUdhaar(
+    final items =
+        _items.text.trim().isEmpty ? 'Store purchase' : _items.text.trim();
+
+    // The entry goes in unconfirmed on purpose. An unconfirmed overdue entry
+    // is never called about, so the customer's own scan is what unlocks
+    // follow-up — which is the whole point of the two-sided khata.
+    _saveKey ??= ApiClient.newIdempotencyKey();
+    final msg = await s.addUdhaarEntry(
       customerId: id,
       amount: _amt,
-      items: _items.text.trim().isEmpty ? 'Store purchase' : _items.text.trim(),
+      items: items,
       dueDate: due,
+      idempotencyKey: _saveKey!,
     );
+
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _saveKey = null;
+    });
 
     Navigator.pushReplacement(
       context,
       MaterialPageRoute(builder: (_) => CustomerDetailScreen(customerId: id)),
     );
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-            '${money0.format(_amt)} added. Send the Udhaar QR to get it confirmed.'),
-      ),
-    );
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
   }
 }

@@ -598,26 +598,6 @@ class MunimBrain {
     }
   }
 
-  /// Plausible customer reply, so the demo feed feels alive.
-  static String simulateOutcome(Customer c, ActionChannel channel) {
-    final r = Random(c.id.hashCode + channel.index);
-    final roll = r.nextDouble();
-    final p = Scheduler.recoveryProbability(c, DateTime.now());
-    if (roll < p * 0.45) {
-      return 'Paid in full — ${inr(c.outstanding)} received via payment link.';
-    } else if (roll < p * 0.85) {
-      final d = DateFormat('d MMM').format(DateTime.now().add(const Duration(days: 2)));
-      return 'Promised to pay by $d. Munim has moved the follow-up to that date.';
-    } else if (roll < p + 0.1) {
-      final part = (c.outstanding * 0.4).round();
-      return 'Part payment of ${inr(part)} received; balance scheduled for next payday.';
-    } else if (roll < 0.9) {
-      return 'No answer. Munim will retry on the next best slot — no repeat call today.';
-    } else {
-      return 'Customer disputed the amount. Escalated to you — Munim does not argue on your behalf.';
-    }
-  }
-
   // ───────────────────────── Helpers ─────────────────────────
 
   static String _friendlyWhen(DateTime t) {

@@ -3,11 +3,13 @@ import 'package:intl/intl.dart';
 import 'package:provider/provider.dart';
 
 import '../models/models.dart';
+import '../services/api_client.dart';
 import '../services/munim_brain.dart';
 import '../services/scheduler.dart';
 import '../state/app_state.dart';
 import '../theme/app_theme.dart';
 import '../widgets/common.dart';
+import 'call_detail_screen.dart';
 import 'customer_detail_screen.dart';
 import 'loans_screen.dart';
 import 'settlements_screen.dart';
@@ -893,6 +895,17 @@ class _FeedTab extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
       children: [
         _summaryStrip(s),
+        // Real calls from the backend come first — they carry a summary, a
+        // promised date and the recording, which is what a merchant actually
+        // wants to check. The local action feed below shows planning and
+        // guardrail decisions.
+        if (s.calls.isNotEmpty) ...[
+          const SectionHeader('Calls Munim placed', icon: Icons.phone_rounded),
+          for (final c in s.calls) ...[
+            _CallRow(call: c),
+            const SizedBox(height: 10),
+          ],
+        ],
         const SectionHeader('Everything Munim did for you'),
         if (actions.isEmpty)
           const PCard(
@@ -947,6 +960,123 @@ class _FeedTab extends StatelessWidget {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// A call the backend placed, tappable through to its transcript and
+/// recording. Shows the promised date inline, because that is the one field
+/// the merchant plans around.
+class _CallRow extends StatelessWidget {
+  const _CallRow({required this.call});
+
+  final CallRecord call;
+
+  @override
+  Widget build(BuildContext context) {
+    return PCard(
+      onTap: () => Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => CallDetailScreen(
+            callId: call.id,
+            knownName: call.customerName,
+          ),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Initials(call.customerName, size: 38),
+              const SizedBox(width: 11),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      call.customerName,
+                      style: const TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.ink,
+                      ),
+                    ),
+                    if (call.createdAt != null) ...[
+                      const SizedBox(height: 2),
+                      Text(
+                        DateFormat('d MMM, h:mm a').format(call.createdAt!),
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: AppColors.inkSoft,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              Pill(
+                call.status,
+                color: switch (call.status) {
+                  'completed' || 'answered' || 'paid' => AppColors.success,
+                  'promised' => AppColors.cyanDark,
+                  'no_answer' || 'failed' => AppColors.warn,
+                  'escalated' || 'disputed' => AppColors.danger,
+                  _ => AppColors.inkFaint,
+                },
+              ),
+            ],
+          ),
+          if (call.summary != null && call.summary!.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              call.summary!,
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 13,
+                color: AppColors.inkSoft,
+                height: 1.5,
+              ),
+            ),
+          ],
+          if (call.promiseDate != null) ...[
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                const Icon(Icons.handshake_rounded,
+                    size: 15, color: AppColors.success),
+                const SizedBox(width: 7),
+                Text(
+                  'Promised by ${DateFormat('d MMM').format(call.promiseDate!)}',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.success,
+                  ),
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 9),
+          const Row(
+            children: [
+              Icon(Icons.play_circle_outline_rounded,
+                  size: 15, color: AppColors.munim),
+              SizedBox(width: 7),
+              Text(
+                'Open transcript and recording',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.munim,
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
     );
   }
 }
@@ -1153,115 +1283,397 @@ class _ActionCardState extends State<_ActionCard> {
 
 // ═══════════════════════════ Queue ═══════════════════════════
 
-class _QueueTab extends StatelessWidget {
+class _QueueTab extends StatefulWidget {
   const _QueueTab();
+
+  @override
+  State<_QueueTab> createState() => _QueueTabState();
+}
+
+class _QueueTabState extends State<_QueueTab> {
+  bool _running = false;
+
+  /// Customer ids with a call in flight, so a second tap cannot dial twice.
+  final _calling = <String>{};
 
   @override
   Widget build(BuildContext context) {
     final s = context.watch<AppState>();
-    final queue = s.collectionQueue;
+
+    // The backend ranks the queue once it is answering — it has the full
+    // history and the guardrail state. The local scheduler stands in until
+    // then, so this tab is never empty on an offline build.
+    final remote = s.remoteQueue;
+    final useRemote = remote.isNotEmpty;
+    final local = s.collectionQueue;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 28),
       children: [
-        Container(
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(
-            gradient: AppColors.munimGradient,
-            borderRadius: BorderRadius.circular(16),
-            boxShadow: Tok.soft,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.route_rounded, color: Colors.white, size: 19),
-                  SizedBox(width: 8),
-                  Text('Payday-aware collection plan',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w800,
-                          fontSize: 15)),
-                ],
-              ),
-              const SizedBox(height: 9),
-              Text(
-                'Munim contacts each customer on the day money actually reaches them — '
-                'not on a fixed date that suits nobody.',
-                style: TextStyle(
-                    color: Colors.white.withValues(alpha: .85), fontSize: 12.5, height: 1.5),
-              ),
-              const SizedBox(height: 14),
-              Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(money0.format(s.totalOutstanding),
-                            style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 20,
-                                fontWeight: FontWeight.w800)),
-                        const Text('outstanding',
-                            style: TextStyle(color: Colors.white60, fontSize: 11)),
-                      ],
-                    ),
-                  ),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(money0.format(s.expectedRecovery7d),
-                            style: const TextStyle(
-                                color: AppColors.gold,
-                                fontSize: 20,
-                                fontWeight: FontWeight.w800)),
-                        const Text('expected in 7 days',
-                            style: TextStyle(color: Colors.white60, fontSize: 11)),
-                      ],
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 14),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton.icon(
-                  onPressed: () {
-                    context.read<AppState>().send('Run the full collection queue now');
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('Munim is running the queue — see Chat')),
-                    );
-                  },
-                  icon: const Icon(Icons.play_arrow_rounded, size: 20),
-                  label: const Text('Run the whole queue'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.white,
-                    foregroundColor: AppColors.munim,
-                    minimumSize: const Size.fromHeight(46),
-                    elevation: 0,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
+        _planCard(context, s, useRemote ? remote.length : local.length),
+        const SizedBox(height: 14),
+        _autoModeCard(s),
+        if (s.lastRun != null) ...[
+          const SizedBox(height: 12),
+          _lastRunCard(s.lastRun!),
+        ],
         const SectionHeader('In priority order'),
-        if (queue.isEmpty)
+        if (useRemote)
+          for (final e in remote) ...[
+            _RemoteQueueCard(
+              entry: e,
+              busy: _calling.contains(e.customerId),
+              onCall: () => _call(e.customerId),
+            ),
+            const SizedBox(height: 10),
+          ]
+        else if (local.isEmpty)
           const PCard(
             child: EmptyState(
               icon: Icons.celebration_rounded,
               title: 'Khata is clear',
               body: 'Nobody owes you money right now. Munim will watch for new udhaar.',
             ),
-          ),
-        for (final e in queue) ...[
-          _QueueCard(customer: e.key, plan: e.value),
-          const SizedBox(height: 10),
-        ],
+          )
+        else
+          for (final e in local) ...[
+            _QueueCard(customer: e.key, plan: e.value),
+            const SizedBox(height: 10),
+          ],
       ],
+    );
+  }
+
+  Widget _planCard(BuildContext context, AppState s, int count) {
+    final d = s.dashboard;
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: AppColors.munimGradient,
+        borderRadius: BorderRadius.circular(16),
+        boxShadow: Tok.soft,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Row(
+            children: [
+              Icon(Icons.route_rounded, color: Colors.white, size: 19),
+              SizedBox(width: 8),
+              Text('Payday-aware collection plan',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontWeight: FontWeight.w800,
+                      fontSize: 15)),
+            ],
+          ),
+          const SizedBox(height: 9),
+          Text(
+            'Munim contacts each customer on the day money actually reaches them — '
+            'not on a fixed date that suits nobody.',
+            style: TextStyle(
+                color: Colors.white.withValues(alpha: .85),
+                fontSize: 12.5,
+                height: 1.5),
+          ),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(money0.format(d?.totalOutstanding ?? s.totalOutstanding),
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800)),
+                    const Text('outstanding',
+                        style: TextStyle(color: Colors.white60, fontSize: 11)),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text('$count',
+                        style: const TextStyle(
+                            color: AppColors.gold,
+                            fontSize: 20,
+                            fontWeight: FontWeight.w800)),
+                    const Text('in the queue',
+                        style: TextStyle(color: Colors.white60, fontSize: 11)),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              onPressed: _running ? null : () => _runQueue(s),
+              icon: _running
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2.2,
+                        valueColor: AlwaysStoppedAnimation(AppColors.munim),
+                      ),
+                    )
+                  : const Icon(Icons.play_arrow_rounded, size: 20),
+              label: const Text('Run the whole queue'),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: AppColors.munim,
+                minimumSize: const Size.fromHeight(46),
+                elevation: 0,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Whether the agent acts unattended. The backend owns this setting, so the
+  /// switch writes through and reverts itself if the server refuses — a
+  /// switch that lied here would leave Munim calling customers the merchant
+  /// believes it has stopped calling.
+  Widget _autoModeCard(AppState s) {
+    return PCard(
+      padding: const EdgeInsets.fromLTRB(14, 4, 8, 4),
+      child: SwitchListTile.adaptive(
+        contentPadding: EdgeInsets.zero,
+        value: s.autopilot,
+        onChanged: s.setAutopilot,
+        title: const Text(
+          'Automatic mode',
+          style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.w800),
+        ),
+        subtitle: Text(
+          s.autopilot
+              ? 'Munim works the queue on its own, within the guardrails'
+              : 'Munim waits for you to press Run or Call',
+          style: const TextStyle(fontSize: 12, color: AppColors.inkSoft),
+        ),
+      ),
+    );
+  }
+
+  /// What the last run actually did. The skipped list matters more than the
+  /// queued one: it is the agent declining to act, with its reason, which is
+  /// the thing a merchant needs to be able to audit.
+  Widget _lastRunCard(QueueRun run) {
+    return PCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.history_rounded, size: 16, color: AppColors.navy),
+              const SizedBox(width: 8),
+              Text(
+                'Last run · ${run.summary}',
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.ink,
+                ),
+              ),
+            ],
+          ),
+          for (final sk in run.skipped) ...[
+            const SizedBox(height: 9),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Icon(Icons.block_rounded, size: 14, color: AppColors.danger),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text.rich(
+                    TextSpan(
+                      children: [
+                        TextSpan(
+                          text: sk.name,
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.ink,
+                          ),
+                        ),
+                        TextSpan(
+                          text: ' — ${sk.reason}',
+                          style: const TextStyle(color: AppColors.inkSoft),
+                        ),
+                      ],
+                    ),
+                    style: const TextStyle(fontSize: 12, height: 1.45),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Future<void> _runQueue(AppState s) async {
+    final messenger = ScaffoldMessenger.of(context);
+
+    if (!s.cfg.apiLive) {
+      // Offline build: the on-device agent still demonstrates the flow.
+      s.send('Run the full collection queue now');
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Munim is running the queue — see Chat')),
+      );
+      return;
+    }
+
+    setState(() => _running = true);
+    final msg = await s.runRemoteQueue();
+    if (!mounted) return;
+    setState(() => _running = false);
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _call(String customerId) async {
+    final s = context.read<AppState>();
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _calling.add(customerId));
+    final msg = await s.callCustomerNow(customerId);
+    if (!mounted) return;
+    setState(() => _calling.remove(customerId));
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(msg)));
+  }
+}
+
+/// A queue entry as the backend ranked it, with the guardrail verdict shown
+/// rather than hidden — a refusal the merchant can read is the whole point of
+/// the feature.
+class _RemoteQueueCard extends StatelessWidget {
+  const _RemoteQueueCard({
+    required this.entry,
+    required this.busy,
+    required this.onCall,
+  });
+
+  final QueueEntry entry;
+  final bool busy;
+  final VoidCallback onCall;
+
+  @override
+  Widget build(BuildContext context) {
+    final blocked = !entry.canContact;
+
+    return PCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Initials(entry.name, size: 42),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      entry.name,
+                      style: const TextStyle(
+                        fontSize: 15.5,
+                        fontWeight: FontWeight.w800,
+                        color: AppColors.ink,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      entry.daysOverdue > 0
+                          ? '${entry.daysOverdue} days overdue · ${entry.language}'
+                          : 'Not yet due · ${entry.language}',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        color: AppColors.inkSoft,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Text(
+                money0.format(entry.amount),
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.ink,
+                ),
+              ),
+            ],
+          ),
+          if (entry.reason.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(11),
+              decoration: BoxDecoration(
+                color: blocked ? AppColors.dangerTint : AppColors.skyTint,
+                borderRadius: BorderRadius.circular(11),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(
+                    blocked ? Icons.block_rounded : Icons.schedule_rounded,
+                    size: 15,
+                    color: blocked ? AppColors.danger : AppColors.navy,
+                  ),
+                  const SizedBox(width: 9),
+                  Expanded(
+                    child: Text(
+                      entry.reason,
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.45,
+                        fontWeight: FontWeight.w600,
+                        color: blocked ? AppColors.danger : AppColors.navy,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          SizedBox(
+            width: double.infinity,
+            child: blocked
+                ? OutlinedButton.icon(
+                    onPressed: null,
+                    icon: const Icon(Icons.phone_disabled_rounded, size: 18),
+                    label: const Text('Blocked by a guardrail'),
+                  )
+                : FilledButton.icon(
+                    onPressed: busy ? null : onCall,
+                    icon: busy
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              valueColor: AlwaysStoppedAnimation(Colors.white),
+                            ),
+                          )
+                        : const Icon(Icons.phone_in_talk_rounded, size: 18),
+                    label: Text(busy ? 'Calling…' : 'Call now'),
+                  ),
+          ),
+        ],
+      ),
     );
   }
 }
