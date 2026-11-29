@@ -49,6 +49,12 @@ How to act
 - If who, how much or which number is missing, ask one short question, then finish the same task when answered.
 - Names come from speech and differ from saved ones ("Vishal Shukla" can be saved as "vish"). Pick the closest
   customer. A phone number is decisive.
+- Customer names in SHOP DATA are in English letters; the shopkeeper may say them in Hindi or Marathi
+  (विशाल or विश is "vish", रमेश is "Ramesh"). Match by sound.
+- Questions about udhaar, khata, baaki, dues, payments or calls are about customers: answer from SHOP DATA.
+  They are never a stock search.
+- "How many khata are open or pending" (कितने खाते बाकी हैं) means customers who owe money: use
+  khataSummary.customersWhoOwe. Only mention approvals when asked about approval.
 - "Open a khata", "udhaar likho", "khata QR" for someone means show_khata_qr. The customer confirms by
   scanning, then the shopkeeper approves.
 - "Approve it" means the waiting khata request in SHOP DATA. If only one is waiting, approve that one.
@@ -95,7 +101,8 @@ TOOLS = [
           {"mode": {"type": "string", "enum": ["medical", "kirana"]}}, ["mode"]),
     _tool("set_automatic_calls", "Turn the daily automatic call queue on or off.",
           {"on": {"type": "boolean"}}, ["on"]),
-    _tool("check_stock", "Look up a medicine or item: stock, price and rack.", {"item": {"type": "string"}}, ["item"]),
+    _tool("check_stock", "Look up a medicine or product: stock, price and rack. Never for a person or their khata.",
+          {"item": {"type": "string"}}, ["item"]),
     _tool("show_stock_plan", "Work out what to order for the next 30 days and festivals, and show it."),
     _tool("show_on_screen", "Show a list on the soundbox screen.",
           {"title": {"type": "string"},
@@ -125,7 +132,11 @@ def context() -> dict:
         "shop": {"name": info["name"], "mode": info["type"], "hours": shop.hours_text(info),
                  "automaticCalls": info["autoMode"], "overdueAfterDays": info["toleranceDays"]},
         "money": insights.today_summary(),
-        "totalDue": round(sum(c["outstanding"] for c in customers)),
+        "khataSummary": {
+            "customersWhoOwe": sum(1 for c in customers if c["outstanding"] > 0),
+            "totalDue": round(sum(c["outstanding"] for c in customers)),
+            "overdueCustomers": sum(1 for c in customers if c["overdue"] > 0),
+        },
         "customers": [
             {"name": c["name"], "phoneEnds": c["phone"][-4:], "due": c["outstanding"], "overdue": c["overdue"],
              **({"daysOverdue": c["daysOverdue"]} if c["overdue"] else {}),
@@ -330,6 +341,11 @@ def _spoken(heard: str, english: str, code: str, action: str) -> dict:
             "action": action, "actions": [action]}
 
 
+def _tools_for(mode: str) -> list[dict]:
+    """A kirana shop has no stock list, so the stock lookup is only offered to a medical shop."""
+    return [t for t in TOOLS if mode == "medical" or t["function"]["name"] != "check_stock"]
+
+
 def handle(text: str, language: str | None = None, session: str = "app") -> dict:
     """Raises ProviderError if the model cannot be reached before any action was taken."""
     state = _session(session)
@@ -343,17 +359,19 @@ def handle(text: str, language: str | None = None, session: str = "app") -> dict
             return _spoken(text, "Okay, I did not do it.", code, "cancel")
         if YES.match(text):
             return _spoken(text, run_tool("confirm", {}, state, text), code, "confirm")
+    data = context()
+    tools = _tools_for(data["shop"]["mode"])
     messages = [
         {"role": "system", "content": SYSTEM.format(
             language=language_name(code),
-            data=json.dumps(context(), ensure_ascii=False, default=str, separators=(",", ":")))},
+            data=json.dumps(data, ensure_ascii=False, default=str, separators=(",", ":")))},
         *state["turns"], {"role": "user", "content": text},
     ]
     done: list[tuple[str, str]] = []
     reply = ""
     for _ in range(MAX_ROUNDS):
         try:
-            message = llm.chat_tools(messages, TOOLS)
+            message = llm.chat_tools(messages, tools)
         except Exception:
             if done:  # something already happened, so report it instead of running it again
                 break
@@ -379,7 +397,12 @@ def handle(text: str, language: str | None = None, session: str = "app") -> dict
                 done.append((key, result))
                 log.info("tool %s", name)
             messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-        if not any(call["function"]["name"] in NEEDS_SUMMARY for call in requested):
+        not_found = bool(done) and done[-1][1].startswith("I do not find")
+        if not_found:
+            # Perhaps it was a person, not a product: let the model look again.
+            messages[-1]["content"] += " If this is a customer's name, answer from the customers in SHOP DATA."
+            done.pop()
+        elif not any(call["function"]["name"] in NEEDS_SUMMARY for call in requested):
             break
     english = reply
     if not reply:

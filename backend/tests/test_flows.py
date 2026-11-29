@@ -594,6 +594,23 @@ def test_a_busy_model_is_replaced_by_the_next_one(monkeypatch):
     assert tried == ["openai/gpt-oss-120b", "llama-3.3-70b-versatile"]
 
 
+def test_a_person_is_not_lost_in_a_stock_search(client, admin, monkeypatch):
+    add_debtor(client, admin, "vish", CUSTOMER, 500)
+    client.patch("/api/shop", headers=admin, json={"type": "medical"})
+    seen = scripted_model(monkeypatch, [("check_stock", {"item": "विशाल"})], "विश पर 500 रुपये बाकी हैं।")
+    reply = say(client, admin, "विशाल का कितना उधार बाकी है?")
+    assert "500" in reply["reply"] and len(seen) == 2
+    assert '"customersWhoOwe":1' in seen[0][0]["content"]
+
+
+def test_kirana_mode_has_no_stock_search():
+    from munim.services import agent
+
+    names = [t["function"]["name"] for t in agent._tools_for("kirana")]
+    assert "check_stock" not in names and "show_khata_qr" in names
+    assert "check_stock" in [t["function"]["name"] for t in agent._tools_for("medical")]
+
+
 def test_assistant_stays_silent_for_background_talk(client, box, monkeypatch):
     scripted_model(monkeypatch, [("ignore", {})])
     reply = client.post("/api/box/command-text", headers=box, json={"text": "hello mic testing"}).json()

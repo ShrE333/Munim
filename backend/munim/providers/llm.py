@@ -77,12 +77,12 @@ def chat_tools(messages: list[dict], tools: list[dict] | None) -> dict:
     url, headers = f"{_base_url()}/chat/completions", _headers()
     failure = ProviderError("No model available")
     for model in _fallbacks():
-        body = {"model": model, "messages": messages, "temperature": 0.2}
+        body = {"model": model, "messages": messages}
         if tools:
             body.update(tools=tools, tool_choice="auto")
         if "gpt-oss" in model:
             body["reasoning_effort"] = "low"  # a soundbox must answer quickly
-        for temperature in (0.2, 0):
+        for temperature in (0, 0.3):
             try:
                 response = request("LLM", "POST", url, headers=headers, json={**body, "temperature": temperature})
                 return response.json()["choices"][0]["message"]
