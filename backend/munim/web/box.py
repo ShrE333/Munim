@@ -28,6 +28,8 @@ def _audio(text: str, language: str, premium: bool = False) -> str | None:
 
 def _respond(text: str, language: str | None) -> dict:
     result = assistant.handle(text, language, session="box")
+    if result.get("ignored"):
+        return {"ignored": True, "heard": result["heard"]}
     result["audio"] = _audio(result["reply"], result["language"])
     return result
 

@@ -65,6 +65,10 @@ After an answer Munim keeps listening for a few seconds, so you can ask follow-u
 
 When a customer asks for something not in stock, Munim says so, shows it on screen and listens for your answer.
 
+Tap the screen while Munim is speaking to interrupt it. A short beep means it is listening, a lower one means it heard you.
+
+You can also say "Call Vishal", "Call 98XXXXXXXX and say the order is ready" (a new number is read back and needs your "yes"), or "Which medicines are running low?".
+
 ## Settings in `.env`
 
 | Name | Meaning |

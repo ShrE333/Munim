@@ -19,10 +19,12 @@ from boxlib.api import Backend
 from boxlib.face import Face
 
 ROOT = Path(__file__).resolve().parent
-# After these replies Munim keeps listening, so a conversation needs the wake word only once.
-FOLLOW_UP_AFTER = {"wake", "chat", "sales_today", "last_payment", "dues", "forecast", "restock", "queue_list",
-                   "pending", "call_customer", "answer_request", "check_stock", "stock_plan", "set_mode"}
 MAX_FOLLOW_UPS = 6
+FOLLOW_UP_SECONDS = 4.5
+# After these announcements the shopkeeper is expected to answer, so no wake word is needed.
+ASKS_FOR_ANSWER = {"availability_request", "khata_pending", "payment_claimed"}
+LISTENING_CUE = audio.chime((880, 1320))
+HEARD_CUE = audio.chime((660,), 4000)
 
 
 class Box:
@@ -39,7 +41,8 @@ class Box:
         self.player = audio.Player(os.getenv("PLAYER", "").strip())
         self.announcements: queue.Queue[dict] = queue.Queue(maxsize=50)
         self.noise = audio.Silence(float(os.getenv("MIN_SPEECH_LEVEL", "220") or 220))
-        self.mic = audio.Mic(os.getenv("MIC_DEVICE", "").strip())
+        self.mic_device = os.getenv("MIC_DEVICE", "").strip()
+        self.mic = audio.Mic(self.mic_device)
         self.speech_id = 0
         self.wake = None
         if self.mode == "vosk":
@@ -69,16 +72,20 @@ class Box:
             time.sleep(2.5)
 
     def poll_screen(self) -> None:
+        failures = 0
         while True:
             try:
                 data = self.backend.screen()
+                failures = 0
                 self.face.update(screen=data["screen"], stats=data["stats"], shop=data["shop"],
                                  shopType=data.get("shopType"), calling=data["calling"], online=True)
             except Exception as exc:
                 print("screen:", exc)
-                self.face.update(online=False)
-                time.sleep(4)
-            time.sleep(1.5)
+                failures += 1
+                if failures >= 3:  # one slow answer is not worth showing "Offline"
+                    self.face.update(online=False)
+                time.sleep(3)
+            time.sleep(1.2)
 
     def watch_keyboard(self) -> None:
         for _ in sys.stdin:
@@ -86,27 +93,32 @@ class Box:
 
     # ------------------------------------------------------------ talking
 
-    def say(self, text: str, encoded: str | None, language: str = "en-IN", mood: str = "neutral") -> None:
+    def say(self, text: str, encoded: str | None, language: str = "en-IN", mood: str = "neutral") -> bool:
+        """Speaks. Returns False when the shopkeeper tapped the screen to interrupt."""
+        finished = True
         wav = base64.b64decode(encoded) if encoded else audio.offline_voice(text, language)
         if wav:
             self.speech_id += 1
             self.face.update(mode="speaking", mood=mood, reply=text, speech={
                 "id": self.speech_id, "frames": audio.envelope(wav), "frameMs": audio.FRAME_MS,
                 "delayMs": self.delay_ms})
-            self.player.play(wav)
-            time.sleep(self.delay_ms / 1000 + 0.15)  # let the Bluetooth speaker finish
+            finished = self.player.play(wav, interrupt=self.face.listen_requested)
+            if finished:
+                time.sleep(self.delay_ms / 1000 + 0.1)  # let the Bluetooth speaker finish
         else:
             self.face.update(mode="idle", mood=mood, reply=text)
             time.sleep(3)
         self.mic.flush()  # never react to our own voice
         self.face.update(mode="idle", mood="neutral", speech=None)
+        return finished
 
     def converse(self, recording: bytes | None, require_wake: bool = False) -> None:
         """Sends one recording, speaks the answer and keeps the conversation going."""
         for _ in range(MAX_FOLLOW_UPS):
             if recording is None:
                 break
-            self.face.update(mode="thinking")
+            self.player.cue(HEARD_CUE)
+            self.face.update(mode="thinking", reply="")
             try:
                 result = self.backend.command(recording, require_wake)
             except Exception as exc:
@@ -119,11 +131,12 @@ class Box:
             print(f"you: {result['heard']}\nmunim: {result['reply']}")
             self.face.update(heard=result["heard"])
             mood = "sad" if result["reply"].lower().startswith("i could not") else "neutral"
-            self.say(result["reply"], result.get("audio"), result.get("language", "en-IN"), mood)
-            if not (self.follow_up and result.get("action") in FOLLOW_UP_AFTER):
+            if not self.say(result["reply"], result.get("audio"), result.get("language", "en-IN"), mood):
+                break  # interrupted: the main loop starts listening at once
+            if not self.follow_up:
                 break
             self.face.update(mode="listening")
-            recording = audio.record(self.mic, self.noise, wait_seconds=5)
+            recording = audio.record(self.mic, self.noise, wait_seconds=FOLLOW_UP_SECONDS)
         self.face.update(mode="idle")
         if self.wake:
             self.wake.reset()
@@ -132,10 +145,10 @@ class Box:
         event = self.announcements.get_nowait()
         happy = event["type"] in ("payment_received", "repayment", "khata_approved", "promise")
         self.face.update(heard="")
-        self.say(event["speak"], event.get("audio"), event.get("language", "en-IN"),
-                 "happy" if happy else "neutral")
-        if event["type"] == "availability_request" and self.announcements.empty():
-            # Munim asked a question, so listen for the answer without the wake word.
+        finished = self.say(event["speak"], event.get("audio"), event.get("language", "en-IN"),
+                            "happy" if happy else "neutral")
+        if finished and event["type"] in ASKS_FOR_ANSWER and self.announcements.empty():
+            self.player.cue(LISTENING_CUE)
             self.face.update(mode="listening")
             self.converse(audio.record(self.mic, self.noise, wait_seconds=7))
 
@@ -146,26 +159,41 @@ class Box:
             threading.Thread(target=job, daemon=True).start()
         print(f"Munim is ready ({self.mode} mode). Face: http://127.0.0.1:{self.face.server.server_port}")
         recent: deque[bytes] = deque(maxlen=15)  # 1.5 s, so "Munim, show..." in one breath is kept
+        alive = time.monotonic()
         while True:
             if not self.announcements.empty():
                 self.announce()
                 recent.clear()
+                alive = time.monotonic()
                 continue
             if self.face.listen_requested.is_set():
                 self.face.listen_requested.clear()
                 self.mic.flush()
+                self.player.cue(LISTENING_CUE)
                 self.face.update(mode="listening", heard="", reply="")
                 self.converse(audio.record(self.mic, self.noise, wait_seconds=6))
                 recent.clear()
+                alive = time.monotonic()
                 continue
             block = self.mic.read()
+            # No data, or pure digital silence, means the microphone was unplugged.
+            if block is not None and any(block):
+                alive = time.monotonic()
+            elif time.monotonic() - alive > 8:
+                try:
+                    self.mic.restart(self.mic_device)
+                except Exception as exc:
+                    print("microphone not available:", exc)
+                alive = time.monotonic()
             if block is None:
                 continue
             recent.append(block)
             if self.mode == "vosk" and self.wake.heard(block):
+                self.player.cue(LISTENING_CUE)
                 self.face.update(mode="listening", heard="", reply="")
-                self.converse(audio.record(self.mic, self.noise, pre_roll=list(recent), end_silence=1.3))
+                self.converse(audio.record(self.mic, self.noise, pre_roll=list(recent), end_silence=1.1))
                 recent.clear()
+                alive = time.monotonic()
             elif self.mode == "cloud" and audio.rms(block) >= self.noise.threshold:
                 # Every sentence goes to the server, which acts only if it starts with "Munim".
                 self.converse(audio.record(self.mic, self.noise, pre_roll=list(recent)[-4:]), require_wake=True)

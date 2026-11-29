@@ -51,8 +51,10 @@ def _with_expiry(item: dict) -> dict:
 
 def items() -> list[dict]:
     return [_with_expiry(row) for row in db.query(
-        'SELECT id, name, available, quantity, price, "expiryDate", "updatedAt" FROM munim_inventory '
-        'WHERE "merchantId" = %s ORDER BY name', (settings.merchant_id,))]
+        'SELECT i.id, i.name, i.available, i.quantity, i.price, i."expiryDate", i."updatedAt", m.category, m.rack, '
+        'm."reorderLevel" FROM munim_inventory i LEFT JOIN munim_medicine_info m '
+        'ON m."merchantId" = i."merchantId" AND m.name = i.name WHERE i."merchantId" = %s ORDER BY i.name',
+        (settings.merchant_id,))]
 
 
 def in_stock(item: dict) -> bool:
@@ -96,14 +98,15 @@ def update(item_id: str, patch: dict) -> dict | None:
         (*changes.values(), item_id, settings.merchant_id))
 
 
-def attention() -> dict:
+def attention(everything: list[dict] | None = None) -> dict:
     """What needs restocking or checking."""
     soon = (date.today() + timedelta(days=90)).isoformat()
-    everything = items()
+    everything = items() if everything is None else everything
     return {
         "outOfStock": [i["name"] for i in everything if not in_stock(i)],
         "lowStock": [{"name": i["name"], "quantity": i["quantity"]} for i in everything
-                     if in_stock(i) and i["quantity"] is not None and i["quantity"] <= LOW_STOCK],
+                     if in_stock(i) and i["quantity"] is not None
+                     and i["quantity"] <= (i.get("reorderLevel") or LOW_STOCK)],
         "expiringWithin90Days": [{"name": i["name"], "expiryDate": i["expiryDate"]} for i in everything
                                  if i["expiryDate"] and date.today().isoformat() <= i["expiryDate"] <= soon],
     }

@@ -41,15 +41,38 @@ def seed_sales() -> int:
     return added
 
 
-def seed_stock() -> int:
-    """Gives sample medicines a made-up quantity, so the stock screen has something to show."""
-    rng = random.Random(11)
-    changed = 0
+def seed_medicines() -> int:
+    """Sample category, rack, price, reorder level and quantity for every medicine, filling gaps only."""
+    rng = random.Random(41)
+    levels = {"fever and pain": 30, "cold and allergy": 25, "stomach": 20, "long term": 20, "hydration": 15,
+              "vitamins": 10, "skin": 8, "other": 6}
+    prices = (("injection", 90, 650), ("inhaler", 180, 450), ("syrup", 55, 160), ("suspension", 45, 130),
+              ("drops", 40, 150), ("cream", 35, 160), ("ointment", 35, 140), ("gel", 60, 180),
+              ("sachet", 8, 25), ("capsule", 30, 190), ("tablet", 15, 180))
+    racks: dict[str, int] = {}
+    rows, changes = [], []
     for item in inventory.items():
-        if item["available"] and item["quantity"] is None:
-            inventory.update(item["id"], {"quantity": rng.choice([3, 4, 12, 18, 25, 40, 60])})
-            changed += 1
-    return changed
+        group = stock.category(item["name"])
+        racks[group] = racks.get(group, 0) + 1
+        letter = "ABCDEFGH"[list(levels).index(group)]
+        rack = f"{letter}-{(racks[group] - 1) // 6 + 1:02d}"
+        level = levels[group]
+        low, high = next(((lo, hi) for word, lo, hi in prices if word in item["name"].lower()), (30, 220))
+        price = item["price"] or rng.randint(low, high)
+        quantity = item["quantity"]
+        if quantity is None:
+            # Roughly one in six is running low, so there is something to reorder.
+            quantity = (rng.randint(1, level) if rng.random() < 0.16 else rng.randint(level + 5, level * 4)) \
+                if item["available"] else 0
+        rows.append((settings.merchant_id, item["name"], group, rack, level))
+        changes.append((quantity, price, item["id"]))
+    with db.tx() as conn:
+        cursor = conn.cursor()
+        cursor.executemany(
+            'INSERT INTO munim_medicine_info ("merchantId", name, category, rack, "reorderLevel") '
+            "VALUES (%s, %s, %s, %s, %s) ON CONFLICT DO NOTHING", rows)
+        cursor.executemany("UPDATE munim_inventory SET quantity = %s, price = %s WHERE id = %s", changes)
+    return len(rows)
 
 
 def seed_item_sales() -> int:
@@ -91,6 +114,7 @@ def main() -> None:
     parser.add_argument("--phone", help="a phone you control, to receive test calls")
     parser.add_argument("--name", default="Test Customer")
     parser.add_argument("--amount", type=float, default=500)
+    parser.add_argument("--medicines-only", action="store_true", help="only the medicine catalogue and its sales")
     parser.add_argument("--remove", action="store_true", help="delete the demo sales")
     args = parser.parse_args()
     db.init(settings.database_url)
@@ -102,9 +126,10 @@ def main() -> None:
             print(db.execute('DELETE FROM munim_item_sales WHERE "merchantId" = %s AND source = \'demo\'',
                              (settings.merchant_id,)), "demo medicine sales removed")
             return
-        print(seed_sales(), "demo sales added")
+        if not args.medicines_only:
+            print(seed_sales(), "demo sales added")
         inventory.import_excel_if_empty()
-        print(seed_stock(), "sample medicines given a demo quantity")
+        print(seed_medicines(), "medicines given sample category, rack, price and quantity")
         print(seed_item_sales(), "weekly demo medicine sales ready")
         if args.phone:
             seed_debtor(args.phone, args.name, args.amount)

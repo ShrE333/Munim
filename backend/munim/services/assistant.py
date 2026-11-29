@@ -7,7 +7,7 @@ from collections import deque
 
 from ..providers import ProviderError, llm, sarvam
 from ..util import language_code, normalize_phone, now_ms, pretty_date, rupees
-from . import availability, calls, insights, inventory, khata, messaging, payments, screen, shop, stock
+from . import agent, availability, calls, insights, inventory, khata, messaging, payments, screen, shop, stock
 
 log = logging.getLogger("munim.assistant")
 
@@ -193,7 +193,7 @@ def _names(rows: list[dict], key: str = "name", limit: int = 5) -> str:
     return shown + (f" and {len(rows) - limit} more" if len(rows) > limit else "")
 
 
-def _person_target(cmd: dict) -> tuple[dict | None, str]:
+def person(cmd: dict) -> tuple[dict | None, str]:
     """Who a QR is meant for: (known customer or None, phone number or empty)."""
     phone = normalize_phone(cmd.get("phone"))
     if phone:
@@ -209,8 +209,8 @@ def _person_target(cmd: dict) -> tuple[dict | None, str]:
     return found[0], normalize_phone(found[0]["phone"])
 
 
-def _khata_qr(cmd: dict) -> str:
-    customer, phone = _person_target(cmd)
+def khata_qr(cmd: dict) -> str:
+    customer, phone = person(cmd)
     qr = khata.create_qr(cmd.get("amount"), customer["id"] if customer else None, "credit")
     amount = rupees(qr["amount"]) if qr["amount"] else None
     who = customer["name"] if customer else f"number ending {phone[-4:]}" if phone else ""
@@ -227,8 +227,8 @@ def _khata_qr(cmd: dict) -> str:
     return reply + " I will ask you to approve it after they send the message."
 
 
-def _payment_qr(cmd: dict) -> str:
-    customer, _ = _person_target(cmd)
+def payment_qr(cmd: dict) -> str:
+    customer, _ = person(cmd)
     amount = khata.check_amount(cmd["amount"]) if cmd.get("amount") else None
     name = shop.get()["name"]
     if customer and customer["outstanding"] > 0:
@@ -252,8 +252,8 @@ def _payment_qr(cmd: dict) -> str:
     return f"The payment QR for {rupees(amount)} is on the screen." if amount else "The payment QR is on the screen."
 
 
-def _confirm_payment(cmd: dict) -> str:
-    customer, _ = _person_target(cmd)
+def confirm_payment(cmd: dict) -> str:
+    customer, _ = person(cmd)
     if not customer:
         return "Who has paid? Say the name."
     waiting = [p for p in payments.recent() if p["customerId"] == customer["id"] and p["status"] != "paid"]
@@ -266,7 +266,7 @@ def _confirm_payment(cmd: dict) -> str:
     return f"Marked {rupees(waiting[0]['amount'])} as received from {customer['name']}."
 
 
-def _check_stock(cmd: dict) -> str:
+def check_stock(cmd: dict) -> str:
     item = str(cmd.get("item") or "").strip()
     if not item:
         return "Which item should I check?"
@@ -279,7 +279,9 @@ def _check_stock(cmd: dict) -> str:
         if not ready:
             return f"No, {found['name']} is out of stock."
         count = f" We have {found['quantity']}." if found["quantity"] is not None else ""
-        return f"Yes, {found['name']} is in stock.{count}"
+        price = f" Price {rupees(found['price'])}." if found.get("price") else ""
+        rack = f" Rack {found['rack']}." if found.get("rack") else ""
+        return f"Yes, {found['name']} is in stock.{count}{price}{rack}"
     if not ready:
         return f"All {item} options are out of stock."
     listed = ", ".join(
@@ -287,7 +289,7 @@ def _check_stock(cmd: dict) -> str:
     return f"In stock: {listed}."
 
 
-def _set_mode(cmd: dict) -> str:
+def set_mode(cmd: dict) -> str:
     mode = cmd.get("mode")
     if mode not in ("medical", "kirana"):
         return "Say switch to medical mode, or switch to kirana mode."
@@ -298,7 +300,7 @@ def _set_mode(cmd: dict) -> str:
     return "Kirana mode is on. Ask me about sales, khata and festival stock."
 
 
-def _stock_plan() -> str:
+def stock_plan() -> str:
     data = stock.plan()
     coming = ", ".join(f"{f['name']} in {f['daysAway']} days" for f in data["festivals"][:2])
     if shop.get()["type"] != "medical":
@@ -391,7 +393,7 @@ def _queue_list() -> str:
     return reply
 
 
-def _queue_run() -> str:
+def queue_run() -> str:
     result = calls.run_queue("manual")
     queued, skipped = result["queued"], result["skipped"]
     if not queued:
@@ -433,14 +435,15 @@ def _pending() -> str:
     return " ".join(parts) or "Nothing is waiting for you."
 
 
-def _decide_khata(cmd: dict, approve: bool) -> str:
+def decide_khata(cmd: dict, approve: bool) -> str:
     waiting = khata.requests("pending_approval")
     if cmd.get("ref"):
         waiting = [w for w in waiting if w["ref"] == str(cmd["ref"]).upper()]
     if cmd.get("name"):
         ids = {c["id"] for c in khata.find_by_name(cmd["name"])}
         wanted = str(cmd["name"]).lower()
-        waiting = [w for w in waiting if w["customerId"] in ids or wanted in (w["customerName"] or "").lower()]
+        waiting = [w for w in waiting if w["customerId"] in ids
+                   or khata.names_alike(wanted, w["customerName"] or "")]
     if cmd.get("amount"):
         waiting = [w for w in waiting if abs(w["amount"] - float(cmd["amount"])) < 0.01]
     if not waiting:
@@ -467,7 +470,7 @@ def _answer_request(cmd: dict) -> str:
     if not waiting:
         # Nothing to answer, so a question about an item is a stock check.
         if cmd.get("item") and shop.get()["type"] == "medical":
-            return _check_stock(cmd)
+            return check_stock(cmd)
         return "No customer question is waiting."
     if len(waiting) > 1:
         return "Which item? Waiting: " + ", ".join(w["item"] for w in waiting[:4]) + "."
@@ -483,14 +486,14 @@ def _answer_request(cmd: dict) -> str:
     return f"{told} about {result['item']}."
 
 
-def _auto(on: bool) -> str:
+def automatic(on: bool) -> str:
     info = shop.update({"autoMode": on})
     if on:
         return f"Automatic mode is on. I will run the queue every day after {info['autoTime']}."
     return "Automatic mode is off. I will call only when you ask."
 
 
-def _clear() -> str:
+def clear() -> str:
     screen.clear()
     return "Done."
 
@@ -511,14 +514,14 @@ def _chat(text: str, history: list[dict]) -> str:
 
 def execute(cmd: dict, text: str, history: list[dict]) -> str:
     actions = {
-        "khata_qr": lambda: _khata_qr(cmd), "payment_qr": lambda: _payment_qr(cmd), "sales_today": _sales,
+        "khata_qr": lambda: khata_qr(cmd), "payment_qr": lambda: payment_qr(cmd), "sales_today": _sales,
         "last_payment": _last_payment, "dues": _dues, "forecast": _forecast, "restock": _restock,
-        "queue_list": _queue_list, "queue_run": _queue_run, "call_customer": lambda: _call_customer(cmd),
-        "pending": _pending, "approve_khata": lambda: _decide_khata(cmd, True),
-        "reject_khata": lambda: _decide_khata(cmd, False), "answer_request": lambda: _answer_request(cmd),
-        "auto_on": lambda: _auto(True), "auto_off": lambda: _auto(False), "clear_screen": _clear,
-        "set_mode": lambda: _set_mode(cmd), "stock_plan": _stock_plan,
-        "confirm_payment": lambda: _confirm_payment(cmd), "check_stock": lambda: _check_stock(cmd),
+        "queue_list": _queue_list, "queue_run": queue_run, "call_customer": lambda: _call_customer(cmd),
+        "pending": _pending, "approve_khata": lambda: decide_khata(cmd, True),
+        "reject_khata": lambda: decide_khata(cmd, False), "answer_request": lambda: _answer_request(cmd),
+        "auto_on": lambda: automatic(True), "auto_off": lambda: automatic(False), "clear_screen": clear,
+        "set_mode": lambda: set_mode(cmd), "stock_plan": stock_plan,
+        "confirm_payment": lambda: confirm_payment(cmd), "check_stock": lambda: check_stock(cmd),
     }
     action = actions.get(cmd.get("intent"))
     return action() if action else _chat(text, history)
@@ -539,6 +542,12 @@ def handle(text: str, language: str | None = None, session: str = "app") -> dict
     """`language` is the spoken language when known. The reply uses the same language."""
     heard = " ".join(text.split())[:600]
     language = language_code(language) if language else None
+    request = WAKE.sub("", heard).strip()
+    if llm.configured() and request:
+        try:
+            return agent.handle(request, language, session)
+        except ProviderError as exc:
+            log.warning("model unavailable, using keywords: %s", exc)
     spoken = WAKE.sub("", heard)
     english, detected = spoken, language
     if spoken and sarvam.configured() and (not spoken.isascii() or (language and not language.startswith("en"))):

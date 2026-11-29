@@ -30,4 +30,4 @@ class Backend:
         return self._call("GET", f"/api/box/events?after={after}", timeout=40)
 
     def screen(self) -> dict:
-        return self._call("GET", "/api/box/screen", timeout=10)
+        return self._call("GET", "/api/box/screen", timeout=20)

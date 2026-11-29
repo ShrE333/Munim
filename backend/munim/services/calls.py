@@ -38,8 +38,11 @@ def _recent_calls() -> dict[str, list[int]]:
     return found
 
 
-def block_reason(customer: dict, history: list[int]) -> str | None:
-    """Why this customer must not be called now, or None."""
+def block_reason(customer: dict, history: list[int], asked: bool = False) -> str | None:
+    """Why this customer must not be called now, or None.
+
+    `asked` means the shopkeeper named this person, which lifts the pacing limits but not the protections.
+    """
     if customer["outstanding"] <= 0:
         return "Nothing is due"
     if not customer["consentGiven"]:
@@ -50,12 +53,12 @@ def block_reason(customer: dict, history: list[int]) -> str | None:
         return "Number is not in ALLOWED_NUMBERS"
     if customer["unconfirmedOverdue"] > 0:
         return "An overdue entry was never confirmed by the customer"
-    promise = customer.get("promiseDate")
+    promise = None if asked else customer.get("promiseDate")
     if promise and now_ms() < promise + DAY_MS:
         return f"Promised to pay by {pretty_date(promise)}"
-    if len(history) >= settings.weekly_call_cap:
+    if not asked and len(history) >= settings.weekly_call_cap:
         return "Weekly call limit reached"
-    if history and now_ms() - max(history) < settings.call_cooldown_hours * 3_600_000:
+    if not asked and history and now_ms() - max(history) < settings.call_cooldown_hours * 3_600_000:
         return "Called recently"
     if not in_call_window():
         return f"Outside calling hours ({settings.call_window_start}:00 to {settings.call_window_end}:00)"
@@ -119,7 +122,7 @@ def call_customer(customer_id: str) -> dict:
     customer = khata.get_customer(customer_id)
     if not customer:
         raise CallError("Customer not found")
-    reason = block_reason(customer, _recent_calls().get(customer_id, []))
+    reason = block_reason(customer, _recent_calls().get(customer_id, []), asked=True)
     if reason:
         raise CallError(reason)
     amount = customer["overdue"] or customer["outstanding"]
@@ -127,6 +130,21 @@ def call_customer(customer_id: str) -> dict:
                     amount, customer["daysOverdue"])
     if not call:
         raise CallError("A call to this customer is already waiting or in progress")
+    return call
+
+
+def call_direct(phone: str, name: str, note: str = "", customer_id: str | None = None) -> dict:
+    """A call the shopkeeper asked for that is not a collection. A number outside the allow list
+    must have been read back and confirmed before this is used."""
+    if not normalize_phone(phone):
+        raise CallError("That phone number is not valid")
+    if not in_call_window():
+        raise CallError(f"Calls are allowed only from {settings.call_window_start}:00 to {settings.call_window_end}:00")
+    call = _enqueue("direct", name, phone, shop.get()["language"], customer_id)
+    if not call:
+        raise CallError("A call to this number is already waiting or in progress")
+    if note:
+        db.execute("UPDATE munim_calls SET note = %s WHERE id = %s", (note[:400], call["id"]))
     return call
 
 
@@ -165,9 +183,13 @@ def recent(limit: int = 100) -> list[dict]:
 def _user_data(call: dict) -> dict:
     data = {"call_ref": call["id"], "customer_name": call["customerName"], "shop_name": shop.get()["name"],
             "language": language_name(language_code(call["language"])), "today": date.today().isoformat(), "purpose": call["purpose"]}
+    # Every variable is always sent, so the agent never reads out an unfilled placeholder.
+    data.update(amount="0", days_overdue="0", item="your order", message="")
     if call["purpose"] == "collection":
         data["amount"] = f"{call['amount']:.0f}"
         data["days_overdue"] = str(call["daysOverdue"] or 0)
+    elif call["purpose"] == "direct":
+        data["message"] = call.get("note") or "The shopkeeper wanted to speak with you."
     else:
         request = db.one('SELECT item FROM munim_requests WHERE id = %s', (call["requestId"],))
         data["item"] = request["item"] if request else "your order"
@@ -198,8 +220,10 @@ def _place_next() -> None:
             (now_ms(), now_ms(), settings.merchant_id)).fetchone()
     if not call:
         return
-    if not is_allowed(call["phone"]):
+    if call["purpose"] != "direct" and not is_allowed(call["phone"]):
         return _fail(call, "Number is not in ALLOWED_NUMBERS")
+    # Read again: the note is saved just after the call is queued.
+    call = db.one("SELECT * FROM munim_calls WHERE id = %s", (call["id"],))
     try:
         execution_id = bolna.place_call(call["phone"], _agent_for(call["purpose"]), _user_data(call))
     except ProviderError as exc:

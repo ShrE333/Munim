@@ -1,12 +1,13 @@
 """API used by the Flutter app. Contract: docs/APP_CHANGES.md."""
 import hashlib
+import json
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 
 from .. import db
 from ..config import settings
-from ..providers import bolna, elevenlabs, llm, paytm, sarvam, waha
+from ..providers import ProviderError, bolna, elevenlabs, llm, paytm, sarvam, waha
 from ..services import assistant, availability, calls, events, insights, inventory, khata, payments, shop, stock
 from ..util import new_id, now_ms, rupees
 from .auth import require_admin
@@ -137,6 +138,39 @@ def status():
         "allowedNumbers": len([n for n in settings.allowed_numbers.split(",") if n.strip()]),
         "publicBaseUrl": settings.public_base_url,
     }
+
+
+@router.get("/diagnostics")
+def diagnostics():
+    """Tests the services whose keys live only on the server. Returns no secrets."""
+    report: dict = {}
+    if llm.configured():
+        try:
+            report["llm"] = {"model": llm.model_name()}
+        except ProviderError as exc:
+            report["llm"] = {"error": str(exc)[:300]}
+    if bolna.configured():
+        try:
+            agent = bolna.get_agent(settings.bolna_agent_id)
+            text = json.dumps(agent, ensure_ascii=False)
+            report["bolna"] = {
+                "agent": agent.get("agent_name"),
+                "variablesInPrompt": [v for v in ("customer_name", "shop_name", "amount", "call_ref", "language",
+                                                  "purpose", "message") if "{" + v + "}" in text],
+                "tools": [t for t in ("send_payment_link", "record_promise") if t in text],
+                "webhookSet": "/api/bolna/webhook" in text,
+            }
+        except ProviderError as exc:
+            report["bolna"] = {"error": str(exc)[:300]}
+    if paytm.configured():
+        try:
+            paytm.create_order(f"MUNIMCHECK{now_ms()}", 1.0, "diagnostics",
+                               f"{settings.public_base_url}/api/paytm/callback")
+            report["paytm"] = {"ok": True, "checkout": paytm.checkout_url("x").split("/theia")[0]}
+        except ProviderError as exc:
+            report["paytm"] = {"error": str(exc)[:600], "midLength": len(settings.paytm_mid),
+                               "keyLength": len(settings.paytm_key), "website": settings.paytm_website}
+    return report
 
 
 @router.get("/shop")
@@ -319,7 +353,8 @@ def sale(body: SaleIn, idempotency_key: str | None = Header(None)):
 @router.post("/assistant")
 def chat(body: AssistantIn):
     result = assistant.handle(body.text, body.language, session="app")
-    return {"reply": result["reply"], "action": result["action"], "language": result["language"]}
+    reply = result["reply"] or "I did not catch a request there. Ask me about sales, khata, stock or calls."
+    return {"reply": reply, "action": result["action"], "language": result["language"]}
 
 
 @router.get("/events")

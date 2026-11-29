@@ -91,9 +91,19 @@ def find_by_phone(phone: str) -> dict | None:
     return next((c for c in customers() if number and normalize_phone(c["phone"]) == number), None)
 
 
+HONORIFICS = {"ji", "jee", "bhai", "sir", "madam", "mr", "mrs", "shri"}
+
+
+def names_alike(spoken: str, saved: str) -> bool:
+    """'Vishal Shukla ji' matches the saved name 'vish'."""
+    said = [w for w in spoken.lower().split() if w not in HONORIFICS]
+    kept = saved.lower().split()
+    return any(len(a) >= 3 and len(b) >= 3 and (a.startswith(b) or b.startswith(a)) for a in said for b in kept)
+
+
 def find_by_name(name: str) -> list[dict]:
     """Best matches for a spoken name."""
-    wanted = " ".join(name.lower().split())
+    wanted = " ".join(w for w in name.lower().split() if w not in HONORIFICS)
     if not wanted:
         return []
     everyone = customers()
@@ -103,6 +113,9 @@ def find_by_name(name: str) -> list[dict]:
     words = [c for c in everyone if set(wanted.split()) <= set(c["name"].lower().split())]
     if words:
         return words
+    alike = [c for c in everyone if names_alike(wanted, c["name"])]
+    if len(alike) == 1:
+        return alike
     scored = []
     for c in everyone:
         score = max(difflib.SequenceMatcher(None, wanted, part).ratio()

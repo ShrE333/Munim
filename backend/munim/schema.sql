@@ -131,6 +131,17 @@ CREATE TABLE IF NOT EXISTS munim_calls (
 CREATE UNIQUE INDEX IF NOT EXISTS munim_calls_one_open ON munim_calls ("merchantId", phone, purpose)
   WHERE status IN ('queued', 'placing', 'initiated', 'ringing', 'in-progress');
 CREATE INDEX IF NOT EXISTS munim_calls_status ON munim_calls ("merchantId", status);
+-- What to say on a call the shopkeeper asked for.
+ALTER TABLE munim_calls ADD COLUMN IF NOT EXISTS note TEXT;
+
+CREATE TABLE IF NOT EXISTS munim_medicine_info (
+  "merchantId" TEXT NOT NULL,
+  name TEXT NOT NULL,
+  category TEXT NOT NULL,
+  rack TEXT,
+  "reorderLevel" INTEGER,
+  PRIMARY KEY ("merchantId", name)
+);
 
 CREATE TABLE IF NOT EXISTS munim_payments (
   id TEXT PRIMARY KEY,

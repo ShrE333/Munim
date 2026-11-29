@@ -20,8 +20,9 @@ It places each call with `POST https://api.bolna.ai/call`, sending these variabl
 | Variable | Collection call | Reminder call |
 |---|---|---|
 | `call_ref`, `customer_name`, `shop_name`, `language`, `today`, `purpose` | yes | yes |
-| `amount`, `days_overdue` | yes | |
-| `item` | | yes |
+| `amount`, `days_overdue` | yes | `0` |
+| `item` | `your order` | yes |
+| `message` (only for `purpose` = `direct`) | empty | empty |
 
 Do not trigger real collection calls from your own script during the demo: the backend only records and reports calls that it places itself.
 
@@ -43,21 +44,33 @@ Namaste {customer_name} ji, main Munim bol raha hoon, {shop_name} se. Kya abhi d
 
 ```
 You are Munim, a polite assistant calling on behalf of {shop_name}.
-Customer: {customer_name}. Amount due: {amount} rupees. Days overdue: {days_overdue}.
-Preferred language: {language}. Today is {today}. Call reference: {call_ref}.
+Customer: {customer_name}. Preferred language: {language}. Today is {today}.
+Call purpose: {purpose}. Amount due: {amount} rupees. Days overdue: {days_overdue}.
+Item: {item}. Message from the shopkeeper: {message}. Call reference: {call_ref}.
 
 Speak in the customer's preferred language, and switch if they do. Keep each turn short.
-1. Confirm you are speaking with {customer_name}. If not, apologise and end the call without mentioning money.
+Always address the person by the customer name above.
+
+If the purpose is "collection":
+1. Confirm you are speaking with {customer_name}. If not, apologise and end without mentioning money.
 2. Tell them the amount due, politely.
 3. Offer to send a payment link on WhatsApp. When they agree, call send_payment_link, then say what it returned.
 4. Ask when they will pay. When they give a date, call record_promise with it as YYYY-MM-DD.
 5. Thank them and end the call.
 
+If the purpose is "direct": give the shopkeeper's message, note their reply, thank them and end.
+Do not mention any money unless the message does.
+
+If the purpose is "restock_reminder": say that {item} is expected at the shop today, then end.
+Do not give medical advice.
+
 Never threaten, shame or pressure. If they dispute the amount, say the shopkeeper will speak with them, and end.
 If they ask you not to call again, agree, apologise and end the call.
 ```
 
-If your dashboard writes variables as `{{name}}`, use that form instead. On the first test call, check that the agent says the customer's name.
+Names and amounts arrive **only on calls placed by Munim** (soundbox, app or queue). A test call started in the Bolna dashboard has no values unless you type them into the dashboard's variable fields.
+
+If your dashboard writes variables as `{{name}}`, use that form instead. Check with `GET /api/diagnostics` (it lists the variables and tools found in the agent).
 
 ## 3. Custom functions (Tools tab)
 

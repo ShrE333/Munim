@@ -94,6 +94,18 @@ class Mic:
         except queue.Empty:
             return None
 
+    def restart(self, device: str = "") -> None:
+        """Reopens the microphone after it was unplugged and plugged back in."""
+        import sounddevice as sd
+
+        try:
+            self.stream.close()
+        except Exception:
+            pass
+        sd._terminate()  # forces PortAudio to look for devices again
+        sd._initialize()
+        self.__init__(device)
+
     def flush(self) -> None:
         while not self.blocks.empty():
             try:
@@ -118,13 +130,24 @@ class Silence:
         return max(self.minimum, floor * 2.2)
 
 
+def chime(notes: tuple[int, ...] = (880, 1320), volume: int = 6000) -> bytes:
+    """A short, soft cue so the shopkeeper knows Munim reacted."""
+    rate = 22050
+    parts = []
+    for note in notes:
+        t = np.arange(int(rate * 0.08)) / rate
+        fade = np.minimum(1, np.minimum(t, t[::-1]) / 0.012)
+        parts.append((np.sin(2 * np.pi * note * t) * fade * volume).astype(np.int16))
+    return to_wav(np.concatenate(parts).tobytes(), rate)
+
+
 def record(mic: Mic, noise: Silence, pre_roll: list[bytes] | None = None, wait_seconds: float = 5.0,
-           end_silence: float = 1.2, max_seconds: float = 14.0) -> bytes | None:
+           end_silence: float = 0.9, max_seconds: float = 12.0) -> bytes | None:
     """Records one sentence. None when nobody spoke."""
     blocks = list(pre_roll or [])
     threshold = noise.threshold
     spoke = bool(pre_roll)
-    quiet = elapsed = 0.0
+    quiet = elapsed = peak = 0.0
     while elapsed < max_seconds:
         block = mic.read()
         if block is None:
@@ -132,7 +155,11 @@ def record(mic: Mic, noise: Silence, pre_roll: list[bytes] | None = None, wait_s
         blocks.append(block)
         seconds = len(block) / 2 / RATE
         elapsed += seconds
-        if rms(block) >= threshold:
+        level = rms(block)
+        if elapsed > 0.6:  # skip our own cue sound when judging how loud the speaker is
+            peak = max(peak, level)
+        # In a noisy shop the sentence ends when the voice drops, not only when the room is silent.
+        if level >= max(threshold, peak * 0.22):
             spoke, quiet = True, 0.0
         else:
             quiet += seconds
@@ -153,16 +180,38 @@ class Player:
         if not self.command:
             raise RuntimeError("No audio player found. Install pulseaudio-utils.")
 
-    def play(self, wav_bytes: bytes) -> None:
+    def play(self, wav_bytes: bytes, interrupt=None) -> bool:
+        """Plays to the end and returns True, or stops early when `interrupt` is set and returns False."""
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "speech.wav"
             path.write_bytes(wav_bytes)
             try:
-                subprocess.run([self.command, str(path)], check=True, timeout=90,
-                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            except (subprocess.SubprocessError, OSError) as exc:
+                process = subprocess.Popen([self.command, str(path)], stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+            except OSError as exc:
                 print("playback failed:", exc)
+                return True
+            deadline = time.monotonic() + 90
+            while process.poll() is None:
+                if (interrupt is not None and interrupt.is_set()) or time.monotonic() > deadline:
+                    process.terminate()
+                    process.wait(timeout=5)
+                    return False
+                time.sleep(0.05)
+            if process.returncode:
+                print("playback failed with code", process.returncode)
                 time.sleep(1)
+            return True
+
+    def cue(self, wav_bytes: bytes) -> None:
+        """Plays a short sound without waiting for it."""
+        try:
+            path = Path(tempfile.gettempdir()) / f"munim_cue_{len(wav_bytes)}.wav"
+            if not path.exists():
+                path.write_bytes(wav_bytes)
+            subprocess.Popen([self.command, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as exc:
+            print("cue failed:", exc)
 
 
 def offline_voice(text: str, language: str = "en-IN") -> bytes | None:

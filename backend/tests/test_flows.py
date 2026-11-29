@@ -426,6 +426,136 @@ def test_rupees_survive_translation_and_stock_questions(client, admin):
     assert "out of stock" in say(client, admin, "is Testol 5 mg available")["reply"]
 
 
+def scripted_model(monkeypatch, *turns):
+    """Replaces the language model with fixed replies and records what it was shown."""
+    from munim.providers import llm
+
+    queue, seen = list(turns), []
+
+    def chat_tools(messages, tools):
+        seen.append(json.loads(json.dumps(messages)))
+        step = queue.pop(0)
+        if isinstance(step, str):
+            return {"role": "assistant", "content": step}
+        return {"role": "assistant", "content": "", "tool_calls": [
+            {"id": f"t{n}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+            for n, (name, args) in enumerate(step)]}
+
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    monkeypatch.setattr(llm, "chat_tools", chat_tools)
+    return seen
+
+
+def test_assistant_reads_shop_data_and_does_several_actions(client, admin, box, fakes, monkeypatch):
+    add_debtor(client, admin, "vish", CUSTOMER, 500)
+    qr = client.post("/api/khata/qr", headers=admin, json={"amount": 100}).json()
+    whatsapp(client, f"KHATA {qr['ref']}")
+    seen = scripted_model(monkeypatch, [("decide_khata", {"decision": "approve", "ref": qr["ref"]}),
+                                        ("clear_screen", {})])
+    reply = client.post("/api/box/command-text", headers=box,
+                        json={"text": "विशाल शुक्ला का खाता अप्रूव करो और क्यूआर हटाओ", "language": "hi-IN"}).json()
+    assert reply["actions"] == ["decide_khata", "clear_screen"] and reply["language"] == "hi-IN"
+    system = seen[0][0]["content"]
+    assert '"vish"' in system and qr["ref"] in system and "Hindi" in system
+    assert "Approved ₹100 for vish" in reply["reply"] and len(seen) == 1  # one model call per command
+    assert client.get("/api/customers", headers=admin).json()[0]["outstanding"] == 600
+
+
+def test_assistant_calls_a_customer_and_confirms_unknown_numbers(client, admin, fakes, monkeypatch):
+    customer_id = add_debtor(client, admin, "vish", CUSTOMER, 500)
+    scripted_model(monkeypatch, [("call_person", {"name": "Vishal Shukla ji"})])
+    assert say(client, admin, "call Vishal Shukla")["action"] == "call_person"
+    tick(client)
+    phone, data = fakes.placed[-1]
+    assert phone == CUSTOMER and data["customer_name"] == "vish" and data["amount"] == "500"
+    assert data["purpose"] == "collection" and customer_id
+    fakes.executions["exec-1"] = {"id": "exec-1", "status": "completed", "conversation_duration": 5}
+    tick(client)
+
+    # A number outside the allow list is read back; the same turn cannot confirm it.
+    scripted_model(monkeypatch, [("call_person", {"phone": "9876501234", "message": "order is ready"}),
+                                 ("confirm_call", {})])
+    reply = say(client, admin, "call 9876501234 and say order is ready")["reply"]
+    assert "9 8 7 6 5 0 1 2 3 4" in reply and "Please say yes" in reply
+    tick(client)
+    assert len(fakes.placed) == 1
+    scripted_model(monkeypatch, [("confirm_call", {})])
+    say(client, admin, "yes")
+    tick(client)
+    phone, data = fakes.placed[-1]
+    assert phone == "919876501234" and data["purpose"] == "direct" and data["message"] == "order is ready"
+
+
+def test_assistant_never_records_a_payment_from_a_question(client, admin, monkeypatch):
+    customer_id = add_debtor(client, admin, "vish", CUSTOMER, 500)
+    client.post("/api/payments", headers=admin, json={"customerId": customer_id, "amount": 500, "send": False})
+    scripted_model(monkeypatch, [("mark_payment_received", {"name": "vish"})])
+    say(client, admin, "did vish pay?")
+    assert client.get("/api/customers", headers=admin).json()[0]["outstanding"] == 500
+
+
+def test_a_busy_model_is_replaced_by_the_next_one(monkeypatch):
+    from munim.config import settings
+    from munim.providers import ProviderError, llm
+
+    class Response:
+        def json(self):
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+    tried = []
+
+    def fake(service, method, url, **kwargs):
+        tried.append(kwargs["json"]["model"])
+        if len(tried) == 1:
+            raise ProviderError("LLM HTTP 429: rate limit")
+        return Response()
+
+    monkeypatch.setattr(settings, "llm_api_key", "gsk_test")
+    monkeypatch.setattr(settings, "llm_model", "openai/gpt-oss-120b")
+    monkeypatch.setattr(llm, "request", fake)
+    assert llm.chat_tools([{"role": "user", "content": "hi"}], None)["content"] == "ok"
+    assert tried == ["openai/gpt-oss-120b", "llama-3.3-70b-versatile"]
+
+
+def test_assistant_stays_silent_for_background_talk(client, box, monkeypatch):
+    scripted_model(monkeypatch, [("ignore", {})])
+    reply = client.post("/api/box/command-text", headers=box, json={"text": "hello mic testing"}).json()
+    assert reply == {"ignored": True, "heard": "hello mic testing"}
+
+
+def test_assistant_falls_back_to_keywords_when_the_model_is_down(client, admin, monkeypatch):
+    from munim.providers import ProviderError, llm
+
+    def down(*args, **kwargs):
+        raise ProviderError("LLM HTTP 503")
+
+    for name in ("chat_tools", "chat_json", "chat"):
+        monkeypatch.setattr(llm, name, down)
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    assert say(client, admin, "today sales")["action"] == "sales_today"
+
+
+def test_diagnostics_and_paytm_host_fallback(client, admin, monkeypatch):
+    from munim.config import settings
+    from munim.providers import paytm
+
+    monkeypatch.setattr(settings, "paytm_mid", "MID2")
+    monkeypatch.setattr(settings, "paytm_key", "0123456789abcdef")
+    tried = []
+
+    def post(url, body, extra_head=None):
+        tried.append(url.split("/")[2])
+        if "paytm.in" not in url:
+            return {"body": {"resultInfo": {"resultCode": "501", "resultMsg": "System Error"}}}
+        return {"body": {"txnToken": "tok"}}
+
+    monkeypatch.setattr(paytm, "_post", post)
+    report = client.get("/api/diagnostics", headers=admin).json()
+    assert report["paytm"]["ok"] and report["paytm"]["checkout"] == "https://securegw-stage.paytm.in"
+    assert tried == ["securestage.paytmpayments.com", "securegw-stage.paytm.in"]
+    assert "securegw-stage.paytm.in" in paytm.checkout_url("o1")
+
+
 def test_forecast_uses_history():
     from munim.services.insights import predict
 
