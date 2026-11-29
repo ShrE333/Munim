@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from .. import db
 from ..config import settings
 from ..util import DAY_MS, IST, new_ref, now_ist, now_ms, pretty_date, start_of_day_ms, to_ms
-from . import calls, events, inventory, messaging, shop
+from . import calls, events, inventory, messaging, screen, shop
 
 OPEN_STATUSES = ("open", "scheduled")
 
@@ -86,6 +86,10 @@ def ask(item: str, query: str, chat_id: str, phone: str, name: str, language: st
     question = (f"A customer needs {item}. How long will it take to get it?" if info["type"] == "medical"
                 else f"A customer is asking for {item}. Is it available?")
     events.emit("availability_request", question, name, request_id, question)
+    if (screen.current() or {}).get("type") != "qr":
+        hint = "Say: it will take 2 days" if info["type"] == "medical" else "Say: yes, it is available"
+        screen.show({"type": "queue", "title": "Customer needs",
+                     "items": [{"name": item, "amount": "", "note": hint}]}, 90)
     messaging.notify_owner(f"{question}\nReply '{request_id} yes', '{request_id} no' or '{request_id} 2 days'.")
     return {"reply": f"Let me check {item} with the shop. We will message you shortly."}
 

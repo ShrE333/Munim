@@ -19,6 +19,7 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # request URLs may carry i
 async def lifespan(app: FastAPI):
     db.init(settings.database_url)
     db.migrate()
+    shop.invalidate()
     shop.get()
     inventory.import_excel_if_empty()
     stop = scheduler.start() if settings.scheduler_enabled else None

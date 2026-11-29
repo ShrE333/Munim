@@ -98,7 +98,7 @@ def box_screen():
         'SELECT "customerName" FROM munim_calls WHERE "merchantId" = %s AND status IN '
         "('placing', 'initiated', 'ringing', 'in-progress') LIMIT 1", (settings.merchant_id,))
     return {
-        "screen": screen.current(), "shop": shop.get()["name"],
+        "screen": screen.current(), "shop": shop.get()["name"], "shopType": shop.get()["type"],
         "stats": {k: data[k] for k in ("todayCollected", "todayCount", "pendingApprovals", "pendingRequests",
                                         "overdueCount")},
         "calling": active["customerName"] if active else None,

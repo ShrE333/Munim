@@ -30,24 +30,29 @@ Last updated: 2026-11-29. **Deadline: today, 2026-11-29.**
 - No direct Pi access from the laptop: the owner copies `box/` with scp and runs the scripts.
 - The owner provides the remaining keys on 2026-11-29.
 
-## State
+## State (2026-11-29, about 12:20 IST)
 
-Built and passing 20 tests against a local Postgres with fake providers: backend API, WhatsApp flows, call queue and Bolna tools, payments, availability, forecast, assistant, soundbox API, scripts, Dockerfile. The image builds and runs. The face was checked visually at 800x480. The Hindi Vosk model contains "मुनीम".
-
-Read-only check on 2026-11-29: the live Neon database connects and its existing tables match; `munim_` tables are not created yet.
-
-**Not yet verified with real services:** WAHA, Bolna, Sarvam, ElevenLabs, Groq/Grok, Paytm, anything on the Pi (mic, speaker, wake word, kiosk), Flutter build and tests, Easy Panel. On 2026-11-29 all those keys, `PUBLIC_BASE_URL` and `ALLOWED_NUMBERS` were still empty.
-
-Commit commands for `main` were given to the owner. Check `git log`.
+- `main` is pushed to GitHub. Backend is live: https://munim-munim-api.gxecwb.easypanel.host
+- **Uncommitted:** speed fix (fewer database round trips, shop cache, shorter chat answers). 20 tests pass. Owner must commit, push and redeploy.
+- Verified live: all read APIs, auth, webhooks, Bolna tool endpoints, language model, Sarvam translation, speech out and speech in, Neon.
+- WhatsApp (WAHA Core, GOWS) is connected. The session is **not** named `default`; the owner must set `WAHA_SESSION` in Easy Panel to the real name (already in local `backend/.env`). Webhook was set from the laptop. One test message was sent successfully. No real inbound message seen yet.
+- Easy Panel holds LLM and Sarvam keys that local `backend/.env` lacks. Never paste the local file over the Easy Panel environment.
+- Not configured: Bolna (teammate working on it), ElevenLabs, Paytm, `UPI_VPA`; `PAYMENT_DEMO_CONFIRM` false.
+- Call queue has nobody callable until `seed_demo.py --phone` is run for an allowed number.
+- UPI payment confirmation added (`payments.claim`, table `munim_payment_claims`). Whether Paytm staging keys are available without KYC is unconfirmed: the owner is checking the dashboard (API Keys section).
+- Live WhatsApp availability and khata approval were seen working on 2026-11-29. 24 tests pass.
+- Added 2026-11-29 after the first deploy (needs commit and redeploy): voice mode switching, `services/stock.py` festival-aware stock plan with `munim_item_sales`, khata and payment QR for a named person or number, voice payment confirmation, on-screen alert for missing items. 23 tests pass. Pi has the new `munim_box.py` and face. Paytm is dropped for the demo (KYC); use `UPI_VPA` and `PAYMENT_DEMO_CONFIRM`.
+- Mic confirmed working on 2026-11-29 (the owner unplugs it at times). Pi disk very low.
+- Pi: software installed, server link and face working, Bluetooth speaker connected (battery was 20%). USB audio adapter is detected but records pure silence: check the microphone plug, jack and switch. Disk 97% full (`sudo apt-get clean` helps). Box and face run as temporary user units `munim-box-live` and `munim-face-live`; autostart not enabled. SSH details come from the owner.
+- Flutter app not tested from here.
 
 ## Next, in order
 
-1. Owner fills `backend/.env` (`ALLOWED_NUMBERS`, WAHA, LLM, Sarvam, ElevenLabs, Bolna, Paytm, `SHOP_WHATSAPP_NUMBER`, `UPI_VPA`; set `PAYMENT_DEMO_CONFIRM=true` if demoing without real payment).
-2. `python scripts/doctor.py`, fix whatever fails.
-3. Deploy (`docs/DEPLOY.md`), `setup_waha.py`, `seed_demo.py`.
-4. Bolna agents (`docs/BOLNA_SETUP.md`), one real test call.
-5. Pi (`box/README.md`).
-6. Flutter wiring, rehearsal, then security items in `docs/ARCHITECTURE.md`.
+1. Commit and push the speed fix; set `WAHA_SESSION` (and `UPI_VPA` or demo confirm) in Easy Panel; Deploy.
+2. Fix the microphone, then `systemctl --user restart munim-box-live`.
+3. Real WhatsApp test from the allowed phone; `seed_demo.py`.
+4. Bolna keys into Easy Panel; one real call (window ends 19:00).
+5. App connect, rehearsal, `autostart.sh`, then security items in `docs/ARCHITECTURE.md`.
 
 ## Likely to need adjustment against real services
 

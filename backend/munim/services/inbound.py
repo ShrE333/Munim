@@ -17,6 +17,7 @@ MAX_PER_MINUTE = 12
 PERSONAL = ("@c.us", "@lid", "@s.whatsapp.net")
 KHATA = re.compile(r"^\W*(?:khata|खाता)(?=\s|$|\W)", re.IGNORECASE)
 REF = re.compile(r"\b(K[A-HJ-NP-Z2-9]{5})\b")
+PAID = re.compile(r"^\W*(?:i\s+(?:have\s+)?)?paid\b[^\d]{0,20}((?:\d\s?){12})?\W*$", re.IGNORECASE)
 
 CLASSIFY_PROMPT = """A WhatsApp message was sent to a shop. Return JSON:
 {"intent": "availability" | "hours" | "balance" | "pay" | "greeting" | "other", "item": string or null}
@@ -162,6 +163,9 @@ def _route(phone: str, chat_id: str, name: str, text: str, english: str, languag
     try:
         if KHATA.match(text) or KHATA.match(english):
             return _khata(phone, chat_id, name, text if KHATA.match(text) else english, language, reply)
+        paid = PAID.match(text) or PAID.match(english)
+        if paid:
+            return _paid(phone, paid.group(1), reply)
         state = _state(chat_id)
         if state and state[0] == "amount":
             amount = _number_in(english)
@@ -211,6 +215,19 @@ def _repay(phone, chat_id, ref, amount, language, reply) -> str:
     messaging.send(phone, f"Pay {rupees(payment['amount'])} to {shop.get()['name']} using this link.",
                    language, link=payment["link"], chat_id=chat_id)
     return "pay_link"
+
+
+def _paid(phone, utr, reply) -> str:
+    customer = khata.find_by_phone(phone)
+    payment = payments.open_for_customer(customer["id"]) if customer else None
+    if not payment:
+        return reply("I do not see a pending payment for your number.", "nothing_due")
+    if not utr:
+        return reply("Please send PAID followed by the 12 digit UPI reference number from your payment app.",
+                     "ask_reference")
+    payments.claim(payment["id"], utr)
+    return reply(f"Thank you. The shop is checking your payment of {rupees(payment['amount'])}. "
+                 "I will confirm once it is received.", "payment_claimed")
 
 
 def _khata(phone, chat_id, name, command, language, reply) -> str:

@@ -1,14 +1,24 @@
 """Shop settings."""
 import re
+import time
 
 from .. import db
 from ..config import settings
 
 _EDITABLE = {"name", "type", "toleranceDays", "autoMode", "autoTime", "openTime", "closeTime", "language", "phone"}
 _TIME = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+CACHE_SECONDS = 3.0
+_cache: dict = {"at": 0.0, "row": None}
+
+
+def invalidate() -> None:
+    _cache["row"] = None
 
 
 def get() -> dict:
+    # Read many times while answering one question, so it is kept for a few seconds.
+    if _cache["row"] is not None and time.monotonic() - _cache["at"] < CACHE_SECONDS:
+        return dict(_cache["row"])
     row = db.one('SELECT * FROM munim_shop WHERE "merchantId" = %s', (settings.merchant_id,))
     if row is None:
         db.execute('INSERT INTO munim_shop ("merchantId", name) VALUES (%s, %s) ON CONFLICT DO NOTHING',
@@ -16,7 +26,8 @@ def get() -> dict:
         row = db.one('SELECT * FROM munim_shop WHERE "merchantId" = %s', (settings.merchant_id,))
     row.pop("merchantId", None)
     row.pop("lastAutoRunDay", None)
-    return row
+    _cache.update(at=time.monotonic(), row=row)
+    return dict(row)
 
 
 def update(patch: dict) -> dict:
@@ -34,6 +45,7 @@ def update(patch: dict) -> dict:
         assignments = ", ".join(f'"{k}" = %s' for k in changes)
         db.execute(f'UPDATE munim_shop SET {assignments} WHERE "merchantId" = %s',
                    (*changes.values(), settings.merchant_id))
+        invalidate()
     return get()
 
 

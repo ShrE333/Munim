@@ -106,6 +106,9 @@ function render() {
   const shop = chip(state.shop || "Munim");
   shop.id = "shop";
   top_.appendChild(shop);
+  if (state.shopType) {
+    top_.appendChild(chip(state.shopType === "medical" ? "✚ Medical" : "Kirana", state.shopType === "medical" ? "call" : ""));
+  }
   const spacer = make("span", undefined, top_);
   spacer.id = "spacer";
   if (!state.online) top_.appendChild(chip("Offline", "off"));

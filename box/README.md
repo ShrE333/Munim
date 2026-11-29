@@ -57,6 +57,13 @@ After an answer Munim keeps listening for a few seconds, so you can ask follow-u
 | "Paracetamol will take 2 days" | Answers the customer |
 | "Execute the queue" / "Call Ramesh" | Places calls one by one |
 | "Turn on automatic mode" | Daily automatic queue |
+| "Switch to medical mode" / "Switch to kirana mode" | Changes the shop type, also in the app |
+| "What stock do we need for next month and the festivals?" | Order suggestions on screen |
+| "Show 100 rupees khata QR for Ramesh" (or a phone number) | QR on screen, link sent on WhatsApp |
+| "Show payment QR for Ramesh" | Payment QR for the amount due, link sent on WhatsApp |
+| "Ramesh has paid" | Records the payment you received, also after the customer reports it |
+
+When a customer asks for something not in stock, Munim says so, shows it on screen and listens for your answer.
 
 ## Settings in `.env`
 

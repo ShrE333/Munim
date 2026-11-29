@@ -6,6 +6,8 @@ import logging
 import secrets
 from urllib.parse import quote
 
+from psycopg.errors import UniqueViolation
+
 from .. import db
 from ..config import settings
 from ..providers import ProviderError, paytm
@@ -88,8 +90,51 @@ def send_link(payment_id: str, chat_id: str | None = None) -> bool:
     return sent
 
 
+def claim(payment_id: str, utr: str) -> str:
+    """The customer says they paid. Nothing is recorded as received until the shopkeeper confirms.
+
+    Returns 'claimed', 'repeat' or 'paid'.
+    """
+    utr = "".join(str(utr).split())
+    if not (len(utr) == 12 and utr.isdigit()):
+        raise khata.KhataError("Enter the 12 digit UPI reference number from your payment app")
+    payment = get(payment_id)
+    if not payment:
+        raise khata.KhataError("Payment not found")
+    if payment["status"] == "paid":
+        return "paid"
+    earlier = db.one('SELECT utr FROM munim_payment_claims WHERE "paymentId" = %s', (payment_id,))
+    if earlier and earlier["utr"] == utr:
+        return "repeat"
+    try:
+        db.execute(
+            'INSERT INTO munim_payment_claims ("paymentId", "merchantId", utr, "claimedAt") VALUES (%s, %s, %s, %s) '
+            'ON CONFLICT ("paymentId") DO UPDATE SET utr = excluded.utr, "claimedAt" = excluded."claimedAt"',
+            (payment_id, settings.merchant_id, utr, now_ms()))
+    except UniqueViolation as exc:
+        raise khata.KhataError("This reference number was already used") from exc
+    db.execute("UPDATE munim_payments SET status = 'claimed' WHERE id = %s AND status = 'created'", (payment_id,))
+    name, amount = payment["customerName"] or "A customer", rupees(payment["amount"])
+    events.emit(
+        "payment_claimed", f"{name} says they paid {amount}", f"UPI reference ending {utr[-4:]}. Check and confirm.",
+        payment_id, f"{name} says they paid {amount}. Please check your payment app, then say "
+        f"{name.split()[0]} has paid.")
+    messaging.notify_owner(f"{name} says they paid {amount}, UPI reference {utr}. Check and mark it received.")
+    return "claimed"
+
+
+def open_for_customer(customer_id: str) -> dict | None:
+    row = db.one(
+        'SELECT id FROM munim_payments WHERE "merchantId" = %s AND "customerId" = %s AND status <> \'paid\' '
+        'ORDER BY "createdAt" DESC LIMIT 1', (settings.merchant_id, customer_id))
+    return get(row["id"]) if row else None
+
+
 def mark_paid(payment_id: str, provider: str, txn_ref: str = "") -> bool:
     """Returns True only the first time, so repeated callbacks change nothing."""
+    if not txn_ref:
+        claimed = db.one('SELECT utr FROM munim_payment_claims WHERE "paymentId" = %s', (payment_id,))
+        txn_ref = claimed["utr"] if claimed else ""
     with db.tx() as conn:
         payment = conn.execute(
             'UPDATE munim_payments SET status = \'paid\', provider = %s, "txnRef" = %s, "paidAt" = %s '

@@ -5,7 +5,7 @@ from datetime import date, datetime, timedelta
 from .. import db
 from ..config import settings
 from ..util import DAY_MS, IST, from_ms, now_ist, now_ms, start_of_day_ms, to_ms
-from . import calls, inventory, khata, shop
+from . import calls, inventory, khata, shop, stock
 
 HISTORY_DAYS = 90
 
@@ -110,6 +110,14 @@ def dashboard() -> dict:
     }
 
 
+def today_summary() -> dict:
+    """Just what "how was business today" needs, in as few queries as possible."""
+    today = _total(start_of_day_ms())
+    return {"todayCollected": today[0], "todayCount": today[1],
+            "yesterdayCollected": _total(start_of_day_ms(1), start_of_day_ms())[0],
+            "collectedLast7Days": _total(start_of_day_ms(6))[0]}
+
+
 def demand(days: int = 30) -> list[dict]:
     """What customers asked for that was not simply available."""
     return db.query(
@@ -142,4 +150,6 @@ def snapshot() -> dict:
         "forecast": prediction,
         "overdueCustomers": [{k: c[k] for k in ("name", "amount", "daysOverdue", "reason")} for c in late[:8]],
         "restock": restock(),
+        "festivalsAhead": stock.upcoming(),
+        "stockPlanNext30Days": stock.plan()["items"][:8],
     }

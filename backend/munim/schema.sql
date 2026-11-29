@@ -197,6 +197,25 @@ CREATE TABLE IF NOT EXISTS munim_inventory (
   UNIQUE ("merchantId", name)
 );
 
+CREATE TABLE IF NOT EXISTS munim_item_sales (
+  id TEXT PRIMARY KEY,
+  "merchantId" TEXT NOT NULL,
+  item TEXT NOT NULL,
+  quantity INTEGER NOT NULL,
+  at BIGINT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'sale'
+);
+CREATE INDEX IF NOT EXISTS munim_item_sales_at ON munim_item_sales ("merchantId", at);
+
+-- A customer's statement that they paid by UPI. One reference can be used only once.
+CREATE TABLE IF NOT EXISTS munim_payment_claims (
+  "paymentId" TEXT PRIMARY KEY,
+  "merchantId" TEXT NOT NULL,
+  utr TEXT NOT NULL,
+  "claimedAt" BIGINT NOT NULL,
+  UNIQUE ("merchantId", utr)
+);
+
 CREATE TABLE IF NOT EXISTS munim_chat_state (
   "merchantId" TEXT NOT NULL,
   "chatId" TEXT NOT NULL,

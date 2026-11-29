@@ -73,7 +73,7 @@ class Box:
             try:
                 data = self.backend.screen()
                 self.face.update(screen=data["screen"], stats=data["stats"], shop=data["shop"],
-                                 calling=data["calling"], online=True)
+                                 shopType=data.get("shopType"), calling=data["calling"], online=True)
             except Exception as exc:
                 print("screen:", exc)
                 self.face.update(online=False)
@@ -134,6 +134,10 @@ class Box:
         self.face.update(heard="")
         self.say(event["speak"], event.get("audio"), event.get("language", "en-IN"),
                  "happy" if happy else "neutral")
+        if event["type"] == "availability_request" and self.announcements.empty():
+            # Munim asked a question, so listen for the answer without the wake word.
+            self.face.update(mode="listening")
+            self.converse(audio.record(self.mic, self.noise, wait_seconds=7))
 
     # ------------------------------------------------------------ main loop
 

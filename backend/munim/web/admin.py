@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from .. import db
 from ..config import settings
 from ..providers import bolna, elevenlabs, llm, paytm, sarvam, waha
-from ..services import assistant, availability, calls, events, insights, inventory, khata, payments, shop
+from ..services import assistant, availability, calls, events, insights, inventory, khata, payments, shop, stock
 from ..util import new_id, now_ms, rupees
 from .auth import require_admin
 
@@ -94,7 +94,13 @@ class PaidIn(BaseModel):
     via: str = "upi"
 
 
+class SoldItem(BaseModel):
+    name: str
+    quantity: int
+
+
 class SaleIn(BaseModel):
+    items: list[SoldItem] = []
     amount: float
     payerName: str = "Walk-in Customer"
     method: str = "upi"
@@ -260,6 +266,11 @@ def inventory_patch(item_id: str, body: ItemPatch):
     return _found(inventory.update(item_id, body.model_dump(exclude_none=True)), "Item")
 
 
+@router.get("/stock-plan")
+def stock_plan(days: int = 30):
+    return stock.plan(max(7, min(days, 90)))
+
+
 @router.get("/forecast")
 def forecast():
     return insights.forecast()
@@ -300,6 +311,8 @@ def sale(body: SaleIn, idempotency_key: str | None = Header(None)):
         if created:
             events.emit("payment_received", f"{rupees(amount)} received", body.payerName[:80], txn_id,
                         f"Payment received. {rupees(amount)}.", conn=conn)
+    if created and body.items:
+        stock.record_sale([(i.name, i.quantity) for i in body.items], txn_id)
     return {"id": txn_id, "amount": amount, "created": bool(created)}
 
 

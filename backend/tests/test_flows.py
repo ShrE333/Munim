@@ -335,6 +335,85 @@ def test_shapes_the_app_expects(client, admin, fakes):
     assert len(fakes.sent) == before + 1
 
 
+def test_mode_switch_and_festival_stock_plan(client, admin, box):
+    from datetime import date as day_
+
+    from munim.services import stock
+
+    assert say(client, admin, "switch to medical mode")["action"] == "set_mode"
+    assert client.get("/api/box/screen", headers=box).json()["shopType"] == "medical"
+    assert "do not have" in say(client, admin, "predict stock for next month")["reply"]
+    client.post("/api/inventory", headers=admin, json={"name": "Cetirizine 10 mg Tablet", "quantity": 4})
+    client.post("/api/sales", headers=admin,
+                json={"amount": 100, "items": [{"name": "Cetirizine 10 mg Tablet", "quantity": 4}]})
+    plan = client.get("/api/stock-plan", headers=admin).json()
+    [item] = [i for i in plan["items"] if i["name"] == "Cetirizine 10 mg Tablet"]
+    assert item["inStock"] == 0 and item["order"] > 0 and plan["usesDemoData"] is False
+    events = client.get("/api/events", headers=admin).json()
+    assert "out_of_stock" in [e["type"] for e in events]
+    reply = say(client, admin, "what stock do we need for the festivals")
+    assert reply["action"] == "stock_plan" and "Cetirizine" in reply["reply"]
+    assert say(client, admin, "switch to kirana mode")["action"] == "set_mode"
+    assert client.get("/api/shop", headers=admin).json()["type"] == "kirana"
+    names = [f["name"] for f in stock.upcoming(45, day_(2026, 11, 29))]
+    assert names == ["Christmas", "New Year"]
+    assert stock.category("ORS Sachet") == "hydration" and stock.category("Metformin 500 mg Tablet") == "long term"
+
+
+def test_qr_for_a_person_and_voice_payment(client, admin, box, fakes):
+    add_debtor(client, admin)
+    reply = say(client, admin, "show 100 rupees khata QR for Ramesh")
+    assert reply["action"] == "khata_qr" and "Ramesh Patil" in reply["reply"] and "WhatsApp" in reply["reply"]
+    assert "wa.me" in fakes.sent[-1][1] and fakes.sent[-1][0].startswith(CUSTOMER)
+    reply = say(client, admin, f"show 50 rupees khata QR for {CUSTOMER_2[2:]}")
+    assert reply["action"] == "khata_qr" and fakes.sent[-1][0].startswith(CUSTOMER_2)
+    assert client.get("/api/box/screen", headers=box).json()["screen"]["amount"] == "₹50"
+
+    reply = say(client, admin, "show payment QR for Ramesh")
+    assert reply["action"] == "payment_qr" and "500" in reply["reply"]
+    assert client.get("/api/box/screen", headers=box).json()["screen"]["title"] == "Pay: Ramesh Patil"
+    assert "/pay/" in fakes.sent[-1][1]
+    assert say(client, admin, "has Ramesh paid")["action"] != "confirm_payment"
+    assert say(client, admin, "Ramesh has paid")["action"] == "confirm_payment"
+    assert client.get("/api/customers", headers=admin).json()[0]["outstanding"] == 0
+    assert "could not find" in say(client, admin, "show khata QR for Suresh")["reply"]
+
+
+def test_missing_medicine_alerts_the_soundbox(client, admin, box):
+    client.patch("/api/shop", headers=admin, json={"type": "medical"})
+    whatsapp(client, "do you have Rarimed 5 mg?")
+    screen = client.get("/api/box/screen", headers=box).json()["screen"]
+    assert screen["title"] == "Customer needs" and "rarimed" in screen["items"][0]["name"].lower()
+
+
+def test_upi_claim_needs_the_shopkeeper(client, admin, fakes):
+    customer_id = add_debtor(client, admin)
+    payment = client.post("/api/payments", headers=admin, json={"customerId": customer_id, "amount": 200}).json()
+    assert "I have paid" in client.get(f"/pay/{payment['id']}").text
+    assert "error=ref" in str(client.post(f"/pay/{payment['id']}/claim", data={"utr": "123"},
+                                          follow_redirects=False).headers["location"])
+    whatsapp(client, "paid")
+    assert "reference" in fakes.sent[-1][1]
+    whatsapp(client, "PAID 4123 4567 8901")
+    assert "checking" in fakes.sent[-1][1]
+    for _ in range(2):
+        client.post(f"/pay/{payment['id']}/claim", data={"utr": "412345678901"})
+    assert client.get("/api/payments", headers=admin).json()[0]["status"] == "claimed"
+    assert client.get(f"/api/customers/{customer_id}", headers=admin).json()["outstanding"] == 500
+    events = client.get("/api/events", headers=admin).json()
+    assert [e["type"] for e in events].count("payment_claimed") == 1
+
+    other = client.post("/api/payments", headers=admin,
+                        json={"customerId": customer_id, "amount": 100, "send": False}).json()
+    reused = client.post(f"/pay/{other['id']}/claim", data={"utr": "412345678901"}, follow_redirects=False)
+    assert "error=ref" in reused.headers["location"]
+
+    client.post(f"/api/payments/{payment['id']}/mark-paid", headers=admin, json={"via": "upi"})
+    paid = next(p for p in client.get("/api/payments", headers=admin).json() if p["id"] == payment["id"])
+    assert paid["status"] == "paid" and paid["txnRef"] == "412345678901"
+    assert client.get(f"/api/customers/{customer_id}", headers=admin).json()["outstanding"] == 300
+
+
 def test_forecast_uses_history():
     from munim.services.insights import predict
 

@@ -70,6 +70,8 @@ The database password has been removed from the source (`defaultNeonConnUri` is 
 | `POST /api/sales` | `{amount, payerName?, method?}` | counter sale, announced by the soundbox |
 | `POST /api/inventory`, `PATCH /api/inventory/{id}` | `{name, available, quantity?, price?, expiryDate?}` | item |
 | `GET /api/status` | | which services are configured |
+| `GET /api/stock-plan?days=30` | | `{hasSalesData, usesDemoData, season, festivals: [{name, date, daysAway}], items: [{name, expected, inStock, order, reason}]}` |
+| `POST /api/sales` with `items: [{name, quantity}]` | | also records what was sold and lowers stock |
 
 ## Screens
 

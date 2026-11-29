@@ -7,7 +7,7 @@ from pydantic import BaseModel
 
 from ..config import settings
 from ..providers import ProviderError, paytm
-from ..services import inventory, payments, screen, shop
+from ..services import inventory, khata, payments, screen, shop
 from ..util import rupees
 
 router = APIRouter()
@@ -27,7 +27,7 @@ main{{background:#fff;border-radius:16px;padding:28px;max-width:360px;width:100%
 h1{{font-size:2.4rem;margin:.3em 0}}p{{margin:.5em 0}}img{{width:220px;max-width:100%}}
 button,a.button{{display:block;width:100%;box-sizing:border-box;margin:10px 0;padding:14px;border:0;border-radius:10px;
 background:#00baf2;color:#fff;font-size:1rem;text-decoration:none;cursor:pointer}}
-a.button{{background:#06245c}}button.demo{{background:#fff;color:#8a5a00;border:2px dashed #d99a00}}small{{color:#667}}
+a.button{{background:#06245c}}input{{width:100%;box-sizing:border-box;padding:13px;border:1px solid #bcc7dd;border-radius:10px;font-size:1rem;text-align:center}}button.demo{{background:#fff;color:#8a5a00;border:2px dashed #d99a00}}small{{color:#667}}
 </style></head><body><main>{body}</main></body></html>""", headers={"Cache-Control": "no-store"})
 
 
@@ -47,16 +47,24 @@ def pay_page(payment_id: str, error: str = ""):
         via = " (demo confirmation, no money moved)" if payment["provider"] == "demo" else ""
         return _page(head + f"<p>✅ Paid{via}. Thank you!</p>")
     parts = [head, f"<p>Khata payment for {escape(payment['customerName'] or 'customer')}</p>"]
-    if error:
+    if error == "ref":
+        parts.append("<p>That reference number was not accepted. Check it and try again.</p>")
+    elif error:
         parts.append("<p>Paytm could not start the payment. Please try another option.</p>")
     if paytm.configured():
         parts.append(f'<form method="post" action="/pay/{escape(payment_id)}/paytm">'
                      "<button>Pay with Paytm (test mode)</button></form>")
     uri = payments.upi_uri(name, payment["amount"], payment_id)
+    if payment["status"] == "claimed":
+        parts.append("<p>⏳ Thank you. The shop is checking your payment.</p>")
     if uri:
         parts.append(f'<a class="button" href="{escape(uri)}">Pay with any UPI app</a>'
                      f'<img alt="UPI QR" src="{screen.qr_image(uri)}">'
-                     "<small>After a UPI payment the shopkeeper confirms it.</small>")
+                     f'<form method="post" action="/pay/{escape(payment_id)}/claim">'
+                     "<p><b>Paid already?</b> Enter the 12 digit UPI reference number.</p>"
+                     '<input name="utr" inputmode="numeric" pattern="[0-9 ]{12,16}" required placeholder="UPI reference (UTR)">'
+                     "<button>I have paid</button></form>"
+                     "<small>The shopkeeper checks it and confirms.</small>")
     if settings.payment_demo_confirm:
         parts.append(f'<form method="post" action="/pay/{escape(payment_id)}/demo">'
                      '<button class="demo">DEMO: mark as paid (no real money)</button></form>')
@@ -78,6 +86,19 @@ def pay_with_paytm(payment_id: str):
                      for k in ("mid", "orderId", "txnToken"))
     return _page(f'<p>Opening Paytm…</p><form name="paytm" method="post" action="{escape(form["url"])}">{fields}'
                  "<noscript><button>Continue</button></noscript></form><script>document.paytm.submit()</script>")
+
+
+@router.post("/pay/{payment_id}/claim")
+async def pay_claim(payment_id: str, request: Request):
+    from starlette.concurrency import run_in_threadpool
+
+    form = await request.form()
+    await run_in_threadpool(_payment, payment_id)
+    try:
+        await run_in_threadpool(payments.claim, payment_id, str(form.get("utr") or ""))
+    except khata.KhataError:
+        return RedirectResponse(f"/pay/{payment_id}?error=ref", 303)
+    return RedirectResponse(f"/pay/{payment_id}", 303)
 
 
 @router.post("/pay/{payment_id}/demo")

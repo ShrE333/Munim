@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from munim import db  # noqa: E402
 from munim.config import settings  # noqa: E402
-from munim.services import inventory, khata, shop  # noqa: E402
+from munim.services import inventory, khata, shop, stock  # noqa: E402
 from munim.util import DAY_MS, is_allowed, now_ist, now_ms, to_ms  # noqa: E402
 
 DAYS = 90
@@ -52,6 +52,27 @@ def seed_stock() -> int:
     return changed
 
 
+def seed_item_sales() -> int:
+    """90 days of made-up weekly medicine sales, marked 'demo', so stock prediction can be shown."""
+    rng = random.Random(23)
+    weekly = {"fever and pain": 28, "cold and allergy": 22, "stomach": 18, "long term": 14, "hydration": 12,
+              "vitamins": 8, "skin": 6, "other": 3}
+    rows = []
+    for item in inventory.items():
+        base = weekly[stock.category(item["name"])] * rng.uniform(0.4, 1.4)
+        for week in range(13):
+            when = now_ms() - (week * 7 + 1) * DAY_MS
+            growth = 1.25 - week * 0.03 if stock.category(item["name"]) == "cold and allergy" else 1.0
+            quantity = max(0, round(base * growth * rng.uniform(0.8, 1.2)))
+            if quantity:
+                rows.append((f"DEMO-{item['id']}-{week}", settings.merchant_id, item["name"], quantity, when))
+    with db.tx() as conn:
+        conn.cursor().executemany(
+            'INSERT INTO munim_item_sales (id, "merchantId", item, quantity, at, source) '
+            "VALUES (%s, %s, %s, %s, %s, 'demo') ON CONFLICT (id) DO NOTHING", rows)
+    return len(rows)
+
+
 def seed_debtor(phone: str, name: str, amount: float) -> None:
     customer = khata.create_customer(name, phone, "Hindi", consent=True)
     khata.update_customer(customer["id"], {"consentGiven": True})
@@ -78,10 +99,13 @@ def main() -> None:
         if args.remove:
             print(db.execute('DELETE FROM txns WHERE "merchantId" = %s AND source = \'demo\'',
                              (settings.merchant_id,)), "demo sales removed")
+            print(db.execute('DELETE FROM munim_item_sales WHERE "merchantId" = %s AND source = \'demo\'',
+                             (settings.merchant_id,)), "demo medicine sales removed")
             return
         print(seed_sales(), "demo sales added")
         inventory.import_excel_if_empty()
         print(seed_stock(), "sample medicines given a demo quantity")
+        print(seed_item_sales(), "weekly demo medicine sales ready")
         if args.phone:
             seed_debtor(args.phone, args.name, args.amount)
     finally:

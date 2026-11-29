@@ -65,6 +65,17 @@ Counts come from provider documentation and must be tested with real keys. Hindi
 ### 4. Sales and forecast
 Today's takings and next month's prediction are calculated from the `txns` table (trend plus weekday pattern). The model only words the answer.
 
+### Payments without a gateway
+Paytm needs account approval, so the demo uses direct UPI:
+1. The customer gets a payment link or sees a QR with the shop's UPI id and the exact amount.
+2. After paying, they enter the 12 digit UPI reference on the page, or send `PAID <reference>` on WhatsApp.
+3. The shopkeeper checks their own payment app and confirms (voice or app). Only then is it recorded.
+
+A reference number can be used once. Nothing verifies the bank transfer automatically; that needs a gateway, and the Paytm checkout code turns on when `PAYTM_MID` and `PAYTM_KEY` are set.
+
+### Medical mode
+One app and one backend: the shop type switches between `kirana` and `medical`, by voice or in Shop settings. Stock prediction uses units sold per medicine over 90 days, then applies season and festival boosts. Those boosts are planning assumptions, and demo sales are labelled as sample data.
+
 ### 5. Soundbox
 - Wake word "Munim" is detected on the Pi (Vosk, offline). Tapping the screen also works.
 - The recording goes to the backend: Sarvam transcribes, the model picks the action or answers from live shop data, and the reply returns as audio.
