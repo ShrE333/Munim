@@ -128,17 +128,7 @@ class AppState extends ChangeNotifier {
       _autopilot = _shop!.autoMode;
     }
 
-    final cust = await api.customers();
-    if (cust.ok && cust.value!.isNotEmpty) {
-      _adoptRemoteCustomers(cust.value!);
-      // Cache what the server said, so a restart with no network opens on the
-      // real book rather than the seeded demo one.
-      _persist(() async {
-        for (final c in _customers) {
-          await _db.upsertCustomer(c);
-        }
-      });
-    }
+    final bookLoaded = await _loadSharedBook();
 
     final appr = await api.khataRequests();
     if (appr.ok) _approvals = appr.value!;
@@ -150,36 +140,69 @@ class AppState extends ChangeNotifier {
     if (q.ok) _remoteQueue = q.value!;
 
     final c = await api.calls();
-    if (c.ok) _calls = c.value!;
+    if (c.ok) {
+      _calls = c.value!;
+      _showCallsAsActivity();
+    }
 
-    _apiReady = dash.ok || cust.ok;
+    _apiReady = dash.ok || bookLoaded;
     _apiNote = _apiReady
         ? 'Synced at ${_clock(DateTime.now())}'
         : 'Backend unreachable — ${api.lastError ?? "unknown"}';
     notifyListeners();
   }
 
-  /// Merge the backend's view of a customer onto the local record.
-  ///
-  /// The contract sends a flat balance and days overdue, not the entry and
-  /// repayment history the local model carries, so a wholesale replace would
-  /// throw away the ledger the Khata screens read. Instead the authoritative
-  /// fields are copied over and anything the backend does not send is kept.
-  void _adoptRemoteCustomers(List<ApiCustomer> remote) {
-    final byId = {for (final r in remote) r.id: r};
-
-    _customers = [
-      for (final local in _customers)
-        if (byId.containsKey(local.id))
-          _applyRemote(local, byId.remove(local.id)!)
-        else
-          local,
-      // Customers the backend knows about and this device does not, e.g.
-      // added from another phone or created by an approved khata request.
-      ...byId.values.map(_customerFromRemote),
-    ];
+  /// Replace the on-screen book with the server's. The same rows feed the
+  /// soundbox, the calls and WhatsApp, so every surface shows one set of
+  /// numbers. Nothing from the built-in demo data is mixed in.
+  Future<bool> _loadSharedBook() async {
+    final book = await api.ledger();
+    if (book.ok) {
+      _customers = book.value!.map(_customerFromLedger).toList();
+    }
+    final payments = await api.transactions();
+    if (payments.ok) {
+      _txns = payments.value!;
+      _dayStats = MockData.dayStats(_txns);
+    }
+    return book.ok;
   }
 
+  Customer _customerFromLedger(ApiCustomerDetail d) =>
+      _customerFromRemote(d.customer).copyWith(
+        entries: d.entries,
+        repayments: d.repayments,
+      );
+
+  /// The activity feed shows the calls that really happened.
+  void _showCallsAsActivity() {
+    _actions
+      ..clear()
+      ..addAll(_calls.map((c) {
+        final at = c.createdAt ?? DateTime.now();
+        return AgentAction(
+          id: c.id,
+          customerId: c.customerId,
+          customerName: c.customerName,
+          channel: ActionChannel.voiceCall,
+          status: switch (c.status) {
+            'completed' => ActionStatus.done,
+            'queued' => ActionStatus.queued,
+            'initiated' || 'ringing' || 'in-progress' || 'placing' ||
+            'processing' =>
+              ActionStatus.running,
+            _ => ActionStatus.failed,
+          },
+          scheduledFor: at,
+          createdAt: at,
+          intent: 'Call with ${c.customerName}',
+          rationale: c.summary ?? 'Call ${c.status}',
+          outcome: c.summary,
+        );
+      }));
+  }
+
+  /// Copy the server's flat customer fields onto a record.
   Customer _applyRemote(Customer local, ApiCustomer r) => local.copyWith(
         name: r.name,
         phone: r.phone,
@@ -212,7 +235,10 @@ class AppState extends ChangeNotifier {
             ),
         ],
         repayments: const [],
-        dueDate: DateTime.now().subtract(Duration(days: r.daysOverdue)),
+        // Overdue only when the server says days have passed.
+        dueDate: r.daysOverdue > 0
+            ? DateTime.now().subtract(Duration(days: r.daysOverdue))
+            : DateTime.now().add(const Duration(days: 30)),
         state: r.state,
         consentGiven: r.consentGiven,
         promiseDate: r.promiseDate,
@@ -267,13 +293,19 @@ class AppState extends ChangeNotifier {
       }
       if (types.any((t) => t.contains('call'))) {
         final r = await api.calls();
-        if (r.ok) _calls = r.value!;
+        if (r.ok) {
+          _calls = r.value!;
+          _showCallsAsActivity();
+        }
       }
-      if (types.any((t) => t.contains('payment') || t.contains('repay'))) {
+      if (types.any((t) =>
+          t.contains('payment') ||
+          t.contains('repay') ||
+          t.contains('khata') ||
+          t.contains('promise'))) {
         final d = await api.dashboard();
         if (d.ok) _dashboard = d.value;
-        final c = await api.customers();
-        if (c.ok && c.value!.isNotEmpty) _adoptRemoteCustomers(c.value!);
+        await _loadSharedBook();
       }
       notifyListeners();
     });
@@ -504,8 +536,7 @@ class AppState extends ChangeNotifier {
   Future<void> _refreshApprovalsAndBook() async {
     final a = await api.khataRequests();
     if (a.ok) _approvals = a.value!;
-    final c = await api.customers();
-    if (c.ok && c.value!.isNotEmpty) _adoptRemoteCustomers(c.value!);
+    await _loadSharedBook();
     final d = await api.dashboard();
     if (d.ok) _dashboard = d.value;
     notifyListeners();

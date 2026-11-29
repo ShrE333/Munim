@@ -1,18 +1,52 @@
 """Pages anyone may open: health, the payment page and the Paytm return address."""
+import hmac
 import logging
 from html import escape
 
+import httpx
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
 from pydantic import BaseModel
 
 from ..config import settings
 from ..providers import ProviderError, paytm
-from ..services import inventory, khata, payments, screen, shop
+from ..services import calls, inventory, khata, payments, screen, shop
 from ..util import rupees
 
 router = APIRouter()
 log = logging.getLogger("munim.pay")
+
+
+@router.get("/api/recordings/{call_id}")
+def recording(call_id: str, request: Request, t: str = ""):
+    """Streams a call recording. The signed token in the address is what allows it."""
+    source = calls.recording_source(call_id)
+    if not hmac.compare_digest(t.encode(), calls.recording_token(call_id).encode()) or not source \
+            or not source.startswith("https://"):
+        raise HTTPException(404, "Recording not found")
+    wanted = {"Range": request.headers["range"]} if "range" in request.headers else {}
+    client = httpx.Client(timeout=30, follow_redirects=True)
+    try:
+        upstream = client.send(client.build_request("GET", source, headers=wanted), stream=True)
+    except httpx.HTTPError as exc:
+        client.close()
+        raise HTTPException(502, "The recording could not be fetched") from exc
+    if upstream.status_code >= 400:
+        upstream.close()
+        client.close()
+        raise HTTPException(502, "The recording is no longer available")
+
+    def stream():
+        try:
+            yield from upstream.iter_bytes(32_768)
+        finally:
+            upstream.close()
+            client.close()
+
+    headers = {k: upstream.headers[k] for k in ("content-length", "content-range", "accept-ranges")
+               if k in upstream.headers}
+    return StreamingResponse(stream(), status_code=upstream.status_code, headers=headers,
+                             media_type=upstream.headers.get("content-type", "audio/mpeg"))
 
 
 @router.get("/api/health")

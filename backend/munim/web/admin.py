@@ -189,8 +189,20 @@ def dashboard():
 
 
 @router.get("/customers")
-def customers():
-    return khata.customers()
+def customers(detail: bool = False):
+    return khata.ledger_book() if detail else khata.customers()
+
+
+@router.get("/transactions")
+def transactions(limit: int = 500):
+    """Payments and sales from the shared database, newest first."""
+    rows = db.query(
+        'SELECT id, "payerName", "payerVpa", amount, at, method, status, rrn, "mdrFee", settled, note, source '
+        'FROM txns WHERE "merchantId" = %s ORDER BY at DESC LIMIT %s',
+        (settings.merchant_id, max(1, min(limit, 2000))))
+    for row in rows:
+        row["settled"] = bool(row["settled"])
+    return rows
 
 
 @router.get("/customers/{customer_id}")

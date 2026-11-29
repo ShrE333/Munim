@@ -426,7 +426,7 @@ def test_rupees_survive_translation_and_stock_questions(client, admin):
     assert "out of stock" in say(client, admin, "is Testol 5 mg available")["reply"]
 
 
-def scripted_model(monkeypatch, *turns):
+def scripted_model(monkeypatch, *turns):  # no turns: the model must not be called
     """Replaces the language model with fixed replies and records what it was shown."""
     from munim.providers import llm
 
@@ -474,24 +474,101 @@ def test_assistant_calls_a_customer_and_confirms_unknown_numbers(client, admin, 
 
     # A number outside the allow list is read back; the same turn cannot confirm it.
     scripted_model(monkeypatch, [("call_person", {"phone": "9876501234", "message": "order is ready"}),
-                                 ("confirm_call", {})])
+                                 ("confirm", {})])
     reply = say(client, admin, "call 9876501234 and say order is ready")["reply"]
     assert "9 8 7 6 5 0 1 2 3 4" in reply and "Please say yes" in reply
     tick(client)
     assert len(fakes.placed) == 1
-    scripted_model(monkeypatch, [("confirm_call", {})])
-    say(client, admin, "yes")
+    scripted_model(monkeypatch)  # a plain yes needs no model at all
+    say(client, admin, "हाँ")
     tick(client)
     phone, data = fakes.placed[-1]
     assert phone == "919876501234" and data["purpose"] == "direct" and data["message"] == "order is ready"
 
 
-def test_assistant_never_records_a_payment_from_a_question(client, admin, monkeypatch):
+def test_assistant_never_records_a_payment_without_a_yes(client, admin, monkeypatch):
     customer_id = add_debtor(client, admin, "vish", CUSTOMER, 500)
     client.post("/api/payments", headers=admin, json={"customerId": customer_id, "amount": 500, "send": False})
+
+    def due():
+        return client.get("/api/customers", headers=admin).json()[0]["outstanding"]
+
+    # The questions that once recorded money by mistake, with and without a question mark.
+    for question in ("did vish pay?", "क्या विश ने अपने 500 रुपये चुकाए?", "क्या विश ने 500 रुपये चुकाए",
+                     "विश ने कितने पैसे चुकाए"):
+        scripted_model(monkeypatch, [("mark_payment_received", {"name": "vish"})])
+        assert "question" in say(client, admin, question)["reply"], question
+    assert due() == 500
+
     scripted_model(monkeypatch, [("mark_payment_received", {"name": "vish"})])
-    say(client, admin, "did vish pay?")
-    assert client.get("/api/customers", headers=admin).json()[0]["outstanding"] == 500
+    assert "Say yes" in say(client, admin, "विश ने पैसे दे दिए")["reply"] and due() == 500
+    scripted_model(monkeypatch)
+    say(client, admin, "नहीं")
+    assert due() == 500
+
+    scripted_model(monkeypatch, [("mark_payment_received", {"name": "vish"})])
+    say(client, admin, "vish has paid")
+    scripted_model(monkeypatch)
+    assert "Recorded" in say(client, admin, "haan")["reply"] and due() == 0
+
+
+def test_one_book_for_the_app_and_a_readable_call(client, admin, monkeypatch):
+    from munim.providers import llm
+    from munim.web import public
+
+    customer_id = add_debtor(client, admin)
+    client.post("/api/sales", headers=admin, json={"amount": 75})
+    [person] = client.get("/api/customers?detail=true", headers=admin).json()
+    assert person["id"] == customer_id and person["entries"][0]["amount"] == 500 and person["repayments"] == []
+    assert client.get("/api/transactions", headers=admin).json()[0]["amount"] == 75
+
+    monkeypatch.setattr(llm, "configured", lambda: True)
+    monkeypatch.setattr(llm, "chat", lambda *a, **k: "Will pay in three days.")
+    monkeypatch.setattr(llm, "chat_json", lambda *a, **k: {"promise_date": None})
+    client.post("/api/queue/run", headers=admin)
+    tick(client)
+    client.post("/api/bolna/webhook?key=hook-secret", json={
+        "id": "exec-1", "status": "completed", "conversation_duration": 30,
+        "transcript": "assistant: Namaste\nuser: तीन दिन में",
+        "telephony_data": {"recording_url": "https://rec.example/1.mp3"}})
+    [row] = client.get("/api/calls", headers=admin).json()
+    assert row["summary"] == "Will pay in three days."
+    call = client.get(f"/api/calls/{row['id']}", headers=admin).json()
+    assert [line["speaker"] for line in call["transcript"]] == ["Munim", "Ramesh Patil"]
+    assert call["recordingUrl"].startswith(f"https://munim.test/api/recordings/{row['id']}?t=")
+
+    class Upstream:
+        status_code = 200
+        headers = {"content-type": "audio/mpeg"}
+
+        def iter_bytes(self, size):
+            yield b"ID3audio"
+
+        def close(self):
+            pass
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def build_request(self, *args, **kwargs):
+            return None
+
+        def send(self, request, stream=False):
+            return Upstream()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(public.httpx, "Client", FakeClient)
+    path = call["recordingUrl"].replace("https://munim.test", "")
+    played = client.get(path)
+    assert played.status_code == 200 and played.content == b"ID3audio"
+    assert client.get(path[:-4] + "0000").status_code == 404
+
+
+def test_recording_needs_its_token(client):
+    assert client.get("/api/recordings/none?t=bad").status_code == 404
 
 
 def test_a_busy_model_is_replaced_by_the_next_one(monkeypatch):

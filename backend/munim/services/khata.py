@@ -72,6 +72,21 @@ def customers() -> list[dict]:
     return result
 
 
+def ledger_book() -> list[dict]:
+    """Every customer with their entries and repayments, in two queries."""
+    merchant = (settings.merchant_id,)
+    entries, repayments = {}, {}
+    for row in db.query('SELECT id, "customerId", amount, at, items, "customerConfirmed", "confirmationRef" '
+                        'FROM udhaar_entries WHERE "merchantId" = %s ORDER BY at', merchant):
+        row["customerConfirmed"] = bool(row["customerConfirmed"])
+        entries.setdefault(row["customerId"], []).append(row)
+    for row in db.query('SELECT id, "customerId", amount, at, via FROM repayments WHERE "merchantId" = %s ORDER BY at',
+                        merchant):
+        repayments.setdefault(row["customerId"], []).append(row)
+    return [{**c, "entries": entries.get(c["id"], []), "repayments": repayments.get(c["id"], [])}
+            for c in customers()]
+
+
 def get_customer(customer_id: str, detail: bool = False) -> dict | None:
     found = next((c for c in customers() if c["id"] == customer_id), None)
     if found and detail:

@@ -154,6 +154,20 @@ class ApiClient {
         (j) => _list(j).map(ApiCustomer.fromJson).toList(),
       );
 
+  /// Every customer with entries and repayments, so the app's own sums match
+  /// the soundbox and the calls exactly.
+  Future<ApiResult<List<ApiCustomerDetail>>> ledger() => _get(
+        '/api/customers',
+        (j) => _list(j).map(ApiCustomerDetail.fromJson).toList(),
+        query: {'detail': 'true'},
+      );
+
+  /// Payments and sales from the shared database, newest first.
+  Future<ApiResult<List<Txn>>> transactions() => _get(
+        '/api/transactions',
+        (j) => _list(j).map(_txn).toList(),
+      );
+
   Future<ApiResult<ApiCustomerDetail>> customer(String id) => _get(
         '/api/customers/$id',
         (j) => ApiCustomerDetail.fromJson(_map(j)),
@@ -514,6 +528,26 @@ List<Map<String, dynamic>> _rows(dynamic v) => v is List
 String _ymd(DateTime d) => '${d.year.toString().padLeft(4, '0')}-'
     '${d.month.toString().padLeft(2, '0')}-'
     '${d.day.toString().padLeft(2, '0')}';
+
+Txn _txn(Map<String, dynamic> t) => Txn(
+      id: _str(t['id']),
+      payerName: _str(t['payerName'], 'Customer'),
+      payerVpa: _str(t['payerVpa']),
+      amount: _dbl(t['amount']),
+      at: _time(t['at']) ?? DateTime.now(),
+      method: PayMethod.values.firstWhere(
+        (m) => m.name == t['method'],
+        orElse: () => PayMethod.upi,
+      ),
+      status: TxnStatus.values.firstWhere(
+        (s) => s.name == t['status'],
+        orElse: () => TxnStatus.success,
+      ),
+      rrn: _str(t['rrn']),
+      mdrFee: _dbl(t['mdrFee']),
+      settled: _bool(t['settled'], true),
+      note: t['note'] as String?,
+    );
 
 UdhaarEntry _entry(Map<String, dynamic> e) => UdhaarEntry(
       id: _str(e['id']),

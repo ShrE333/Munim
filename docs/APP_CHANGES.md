@@ -1,5 +1,11 @@
 # Flutter app changes
 
+## One shared book (29 November, afternoon)
+
+Changed in `app/lib/state/app_state.dart` and `app/lib/services/api_client.dart`: when a backend is configured, customers, ledger entries, payments and the activity feed all come from the server (`GET /api/customers?detail=true`, `GET /api/transactions`, `GET /api/calls`). Built-in sample data shows only offline. Settlements and loans are still sample data.
+
+`GET /api/calls/{id}` now returns `transcript` as a list of `{speaker, text}`, a `summary`, and a `recordingUrl` served by the backend. Rebuild the app to pick up the changes.
+
 ## Status on 29 November
 
 The integration commit `e97c1cc` is now in `app/`. Please pull the `main` branch and work inside `app/` from now on, not on the `App` branch.
