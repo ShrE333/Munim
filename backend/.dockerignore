@@ -1,0 +1,10 @@
+.env
+.env.*
+.cache/
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.db
+tests/
+requirements-dev.txt

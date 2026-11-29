@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- AppColors.navy — keeps the launcher, the splash and the app header
+         the same blue, so there is no colour flash on cold start. -->
+    <color name="munim_navy">#012B72</color>
+</resources>

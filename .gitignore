@@ -14,3 +14,7 @@ frontend/dist/
 
 # local database
 backend/medicine_agent.db
+# backend cache and soundbox downloads
+backend/.cache/
+box/models/
+box/.cache/
