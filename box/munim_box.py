@@ -21,7 +21,7 @@ from boxlib.face import Face
 ROOT = Path(__file__).resolve().parent
 # After these replies Munim keeps listening, so a conversation needs the wake word only once.
 FOLLOW_UP_AFTER = {"wake", "chat", "sales_today", "last_payment", "dues", "forecast", "restock", "queue_list",
-                   "pending", "call_customer", "answer_request"}
+                   "pending", "call_customer", "answer_request", "check_stock", "stock_plan", "set_mode"}
 MAX_FOLLOW_UPS = 6
 
 

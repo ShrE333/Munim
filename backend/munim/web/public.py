@@ -1,4 +1,5 @@
 """Pages anyone may open: health, the payment page and the Paytm return address."""
+import logging
 from html import escape
 
 from fastapi import APIRouter, HTTPException, Request
@@ -11,6 +12,7 @@ from ..services import inventory, khata, payments, screen, shop
 from ..util import rupees
 
 router = APIRouter()
+log = logging.getLogger("munim.pay")
 
 
 @router.get("/api/health")
@@ -80,7 +82,8 @@ def pay_with_paytm(payment_id: str):
         return RedirectResponse(f"/pay/{payment_id}", 303)
     try:
         form = payments.start_paytm(payment)
-    except ProviderError:
+    except ProviderError as exc:
+        log.warning("could not start a Paytm payment: %s", exc)
         return RedirectResponse(f"/pay/{payment_id}?error=1", 303)
     fields = "".join(f'<input type="hidden" name="{k}" value="{escape(form[k])}">'
                      for k in ("mid", "orderId", "txnToken"))

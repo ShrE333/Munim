@@ -20,7 +20,7 @@ _lock = threading.Lock()
 
 INTENTS = {"khata_qr", "payment_qr", "sales_today", "last_payment", "dues", "forecast", "restock", "queue_list",
            "queue_run", "call_customer", "pending", "approve_khata", "reject_khata", "answer_request", "auto_on",
-           "auto_off", "clear_screen", "set_mode", "stock_plan", "confirm_payment", "chat"}
+           "auto_off", "clear_screen", "set_mode", "stock_plan", "confirm_payment", "check_stock", "chat"}
 
 CLASSIFY_PROMPT = """You turn a shopkeeper's request into JSON for their assistant Munim.
 Return: {"intent": "...", "amount": number or null, "name": string or null, "item": string or null,
@@ -32,6 +32,8 @@ payment_qr: show a payment QR code, or collect money from a person (set name or 
 confirm_payment: the shopkeeper states that a person has paid (set name). A question is not a statement.
 set_mode: switch the shop to medical (pharmacy) mode or kirana (general store) mode.
 stock_plan: predict which stock to buy, demand for next month, or festival stock.
+check_stock: the shopkeeper ASKS whether one item is in stock or how many are left (set item).
+A question such as "is paracetamol in stock" is check_stock, never answer_request.
 sales_today: how much was collected today or how business went today. last_payment: the latest payment.
 dues: how much customers owe. forecast: predicted sales for next month.
 restock: what to order, stock or inventory to check. queue_list: who is waiting to be called.
@@ -89,6 +91,8 @@ def rules(text: str) -> dict:
     elif has(r"\bfestivals?\b", r"\b(stock|medicines?|inventory)\b.*\b(predict\w*|forecast|next month|plan)\b",
              r"\b(predict\w*|forecast|plan)\b.*\b(stock|medicines?|inventory|demand)\b"):
         result["intent"] = "stock_plan"
+    elif asked := re.search(r"^\s*(?:is|are|do we have|how many|how much)\s+(.+?)\s+(?:in stock|available|left)\b", t):
+        result.update(intent="check_stock", item=asked.group(1))
     elif has(r"\b(clear|close|hide|remove)\b.*\b(screen|qr|code)\b"):
         result["intent"] = "clear_screen"
     elif has(r"\bauto(matic)?( calling)? mode\b", r"\bauto ?pilot\b"):
@@ -260,6 +264,27 @@ def _confirm_payment(cmd: dict) -> str:
     payments.mark_paid(waiting[0]["id"], "upi")
     screen.clear()
     return f"Marked {rupees(waiting[0]['amount'])} as received from {customer['name']}."
+
+
+def _check_stock(cmd: dict) -> str:
+    item = str(cmd.get("item") or "").strip()
+    if not item:
+        return "Which item should I check?"
+    matches = inventory.lookup(item)
+    if not matches:
+        return f"I do not find {item} in the stock list."
+    ready = [m for m in matches if inventory.in_stock(m)]
+    if len(matches) == 1:
+        found = matches[0]
+        if not ready:
+            return f"No, {found['name']} is out of stock."
+        count = f" We have {found['quantity']}." if found["quantity"] is not None else ""
+        return f"Yes, {found['name']} is in stock.{count}"
+    if not ready:
+        return f"All {item} options are out of stock."
+    listed = ", ".join(
+        m["name"] + (f", {m['quantity']} left" if m["quantity"] is not None else "") for m in ready[:3])
+    return f"In stock: {listed}."
 
 
 def _set_mode(cmd: dict) -> str:
@@ -440,6 +465,9 @@ def _answer_request(cmd: dict) -> str:
         wanted = inventory.words(cmd["item"])
         waiting = [w for w in waiting if wanted & inventory.words(w["item"])] or waiting
     if not waiting:
+        # Nothing to answer, so a question about an item is a stock check.
+        if cmd.get("item") and shop.get()["type"] == "medical":
+            return _check_stock(cmd)
         return "No customer question is waiting."
     if len(waiting) > 1:
         return "Which item? Waiting: " + ", ".join(w["item"] for w in waiting[:4]) + "."
@@ -490,7 +518,7 @@ def execute(cmd: dict, text: str, history: list[dict]) -> str:
         "reject_khata": lambda: _decide_khata(cmd, False), "answer_request": lambda: _answer_request(cmd),
         "auto_on": lambda: _auto(True), "auto_off": lambda: _auto(False), "clear_screen": _clear,
         "set_mode": lambda: _set_mode(cmd), "stock_plan": _stock_plan,
-        "confirm_payment": lambda: _confirm_payment(cmd),
+        "confirm_payment": lambda: _confirm_payment(cmd), "check_stock": lambda: _check_stock(cmd),
     }
     action = actions.get(cmd.get("intent"))
     return action() if action else _chat(text, history)

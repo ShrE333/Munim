@@ -1,11 +1,17 @@
 """Sarvam: Indian language speech-to-text, translation and text-to-speech."""
 import base64
+import re
 
 from ..config import settings
 from . import ProviderError, request
 
 BASE = "https://api.sarvam.ai"
 _TRANSLATE_LIMIT = 900
+
+
+def spell_rupees(text: str) -> str:
+    """'₹1,000' becomes '1,000 rupees', which translates and reads aloud correctly."""
+    return re.sub(r"₹\s?(\d[\d,]*(?:\.\d+)?)", r"\1 rupees", text)
 
 
 def configured() -> bool:
@@ -54,7 +60,7 @@ def _chunks(text: str, size: int) -> list[str]:
 
 def from_english(text: str, target: str) -> str:
     translated = []
-    for chunk in _chunks(text, _TRANSLATE_LIMIT):
+    for chunk in _chunks(spell_rupees(text), _TRANSLATE_LIMIT):
         data = _post("/translate", json={
             "input": chunk, "source_language_code": "en-IN",
             "target_language_code": target, "model": "sarvam-translate:v1",
@@ -65,7 +71,7 @@ def from_english(text: str, target: str) -> str:
 
 def text_to_speech(text: str, language: str) -> bytes:
     """WAV bytes."""
-    body = {"text": text[:2400], "model": settings.sarvam_tts_model, "speaker": settings.sarvam_tts_speaker,
+    body = {"text": spell_rupees(text)[:2400], "model": settings.sarvam_tts_model, "speaker": settings.sarvam_tts_speaker,
             "output_audio_codec": "wav"}
     try:
         data = _post("/text-to-speech", json={**body, "target_language_code": language})

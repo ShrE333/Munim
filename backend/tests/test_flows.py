@@ -414,6 +414,18 @@ def test_upi_claim_needs_the_shopkeeper(client, admin, fakes):
     assert client.get(f"/api/customers/{customer_id}", headers=admin).json()["outstanding"] == 300
 
 
+def test_rupees_survive_translation_and_stock_questions(client, admin):
+    from munim.providers import sarvam
+
+    assert sarvam.spell_rupees("₹1,000 added, ₹5.50 left") == "1,000 rupees added, 5.50 rupees left"
+    client.patch("/api/shop", headers=admin, json={"type": "medical"})
+    client.post("/api/inventory", headers=admin, json={"name": "Testol 5 mg Tablet", "quantity": 7})
+    reply = say(client, admin, "is Testol 5 mg in stock")
+    assert reply["action"] == "check_stock" and "7" in reply["reply"]
+    client.post("/api/inventory", headers=admin, json={"name": "Testol 5 mg Tablet", "quantity": 0})
+    assert "out of stock" in say(client, admin, "is Testol 5 mg available")["reply"]
+
+
 def test_forecast_uses_history():
     from munim.services.insights import predict
 

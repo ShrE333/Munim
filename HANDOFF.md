@@ -39,6 +39,7 @@ Last updated: 2026-11-29. **Deadline: today, 2026-11-29.**
 - Easy Panel holds LLM and Sarvam keys that local `backend/.env` lacks. Never paste the local file over the Easy Panel environment.
 - Not configured: Bolna (teammate working on it), ElevenLabs, Paytm, `UPI_VPA`; `PAYMENT_DEMO_CONFIRM` false.
 - Call queue has nobody callable until `seed_demo.py --phone` is run for an allowed number.
+- 2026-11-29 13:30: commit 99bcc18 deployed and tested live (mode switch, person QR codes, WhatsApp, Pi screen). Uncommitted fixes: rupee sign translated as dollar, stock questions, Paytm error logging. Paytm keys are on the server but order creation fails: run doctor.py in the service console. Server lacks UPI_VPA and PAYMENT_DEMO_CONFIRM; demo data not seeded; Bolna not configured. The App branch now holds the same app moved into app/ (nothing to merge).
 - UPI payment confirmation added (`payments.claim`, table `munim_payment_claims`). Whether Paytm staging keys are available without KYC is unconfirmed: the owner is checking the dashboard (API Keys section).
 - Live WhatsApp availability and khata approval were seen working on 2026-11-29. 24 tests pass.
 - Added 2026-11-29 after the first deploy (needs commit and redeploy): voice mode switching, `services/stock.py` festival-aware stock plan with `munim_item_sales`, khata and payment QR for a named person or number, voice payment confirmation, on-screen alert for missing items. 23 tests pass. Pi has the new `munim_box.py` and face. Paytm is dropped for the demo (KYC); use `UPI_VPA` and `PAYMENT_DEMO_CONFIRM`.
