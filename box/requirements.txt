@@ -1,0 +1,5 @@
+numpy
+python-dotenv
+requests
+sounddevice
+vosk
